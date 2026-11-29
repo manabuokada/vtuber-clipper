@@ -36,11 +36,18 @@ JST = timezone(timedelta(hours=9))
 
 
 def clean_name(name: str) -> str:
-    # Remove English slash suffix or decorative prefixes for search
-    s = re.split(r"[/｜|【\[]", name)[0]
-    s = re.sub(r"^(?:Conte\s*Ch\.|Meimu\s*ch\.|Chau\s*Ch\.)", "", s, flags=re.I)
-    s = re.sub(r"-Hitode-", "", s, flags=re.I)
-    return s.strip() or name.strip()
+    """検索精度向上のため、副題・英字チャンネル接頭辞・ハイフン囲み英字表記を汎用的に除去する。"""
+    raw = str(name or "").strip()
+    if not raw:
+        return ""
+    s = re.split(r"[/｜|【\[]", raw)[0].strip()
+    without_prefix = re.sub(r"^[A-Za-z][A-Za-z0-9._-]{0,24}\s*Ch\.?\s+", "", s, flags=re.I).strip()
+    if without_prefix:
+        s = without_prefix
+    without_hyphen_tag = re.sub(r"\s*-[A-Za-z0-9][A-Za-z0-9\s_.-]{0,30}-\s*", " ", s).strip()
+    if without_hyphen_tag:
+        s = without_hyphen_tag
+    return s or raw
 
 
 def flat_yt_search(query: str, limit: int = 25) -> list[dict]:
