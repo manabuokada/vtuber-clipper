@@ -72,3 +72,14 @@ notifications:
   # OAuth 失効・API エラー・定例実行異常用のアラート先 Webhook URL
   # 未設定時は notify_webhook_url へ自動フォールバック
   alert_webhook_url: ""
+
+# 依存ツール（yt-dlp 等）メンテナンス設定（scripts/maintenance/check_updates.py）
+maintenance:
+  yt_dlp:
+    # notify_only: 更新検知と通知のみ（デフォルト・安全側）
+    # auto_update: .venv 管理下の yt-dlp を自動更新＋更新後検証（システムバイナリ時は自動上書きしない）
+    mode: notify_only
+    # 更新検知時・自動更新完了時に Webhook 通知を送るか
+    notify_on_update: true
+    # 自動更新後に --version / --help で健全性検証を行うか
+    verify_after_update: true

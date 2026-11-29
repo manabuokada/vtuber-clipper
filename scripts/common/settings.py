@@ -47,6 +47,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "notify_webhook_url": "",
         "alert_webhook_url": "",
     },
+    "maintenance": {
+        "yt_dlp": {
+            "mode": "notify_only",  # "notify_only" | "auto_update"
+            "notify_on_update": True,
+            "verify_after_update": True,
+        },
+    },
 }
 
 
@@ -268,4 +275,31 @@ def resolve_notification_urls(
     return {
         "notify_webhook_url": notify_url,
         "alert_webhook_url": alert_url,
+    }
+
+
+def resolve_maintenance_config(
+    settings: dict[str, Any],
+    *,
+    mode: str | None = None,
+    notify_on_update: bool | None = None,
+    verify_after_update: bool | None = None,
+) -> dict[str, Any]:
+    """maintenance.yt_dlp セクション（更新チェック／自動アップデート設定）を解決して返す。"""
+    mcfg = settings.get("maintenance") or {}
+    yt_cfg = mcfg.get("yt_dlp") or {}
+    defaults = DEFAULT_SETTINGS["maintenance"]["yt_dlp"]
+
+    resolved_mode = str(_pick(mode, yt_cfg.get("mode"), defaults["mode"])).strip().lower()
+    if resolved_mode not in {"notify_only", "auto_update"}:
+        resolved_mode = defaults["mode"]
+
+    return {
+        "mode": resolved_mode,
+        "notify_on_update": bool(
+            _pick(notify_on_update, yt_cfg.get("notify_on_update"), defaults["notify_on_update"])
+        ),
+        "verify_after_update": bool(
+            _pick(verify_after_update, yt_cfg.get("verify_after_update"), defaults["verify_after_update"])
+        ),
     }

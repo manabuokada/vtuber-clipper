@@ -23,6 +23,7 @@ BASE_DIR = Path(__file__).resolve().parents[2]
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
+from scripts.common.runtime import resolve_ytdlp_executable  # noqa: E402
 from scripts.common.settings import (  # noqa: E402
     DEFAULT_SETTINGS_PATH,
     load_settings,
@@ -44,7 +45,7 @@ def clean_name(name: str) -> str:
 
 def flat_yt_search(query: str, limit: int = 25) -> list[dict]:
     p = subprocess.run(
-        ["yt-dlp", "--flat-playlist", "--dump-json", "--no-warnings", f"ytsearch{limit}:{query}"],
+        [resolve_ytdlp_executable(), "--flat-playlist", "--dump-json", "--no-warnings", f"ytsearch{limit}:{query}"],
         capture_output=True,
         text=True,
         timeout=30,
