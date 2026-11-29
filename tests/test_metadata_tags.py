@@ -151,6 +151,102 @@ class MetadataTagsTest(unittest.TestCase):
                 self.assertEqual(updated["default_tags"], ["テストV", "TestV"])
                 self.assertEqual(updated["category_tags"], ["雑談", "ホラー"])
 
+    def test_escape_youtube_description_formatting_and_idempotency(self) -> None:
+        """YouTube 概要欄の -取り消し線- / *太字* / _斜体_ 誤発動が Unicode 類似記号へ置換され、再適用しても冪等であること。"""
+        src = (
+            "▼元チャンネル：サンプル。 -Sample-\n"
+            "サブ表記：（-Foo-Bar-）\n"
+            "*重要なお知らせ* と _斜体テスト_ と *_複合装飾_*\n"
+        )
+        escaped, replacements = mu.escape_youtube_description_formatting(src)
+
+        # 各種書式記号が YouTube パーサ非対象の Unicode 類似記号へ置換されていること
+        self.assertIn("▼元チャンネル：サンプル。 \u2010Sample\u2010", escaped)
+        self.assertIn("サブ表記：（\u2010Foo-Bar\u2010）", escaped)
+        self.assertIn("\uff0a重要なお知らせ\uff0a", escaped)
+        self.assertIn("\uff3f斜体テスト\uff3f", escaped)
+        self.assertIn("\uff0a\uff3f複合装飾\uff3f\uff0a", escaped)
+        self.assertEqual(
+            replacements,
+            [
+                ("-Sample-", "\u2010Sample\u2010"),
+                ("-Foo-Bar-", "\u2010Foo-Bar\u2010"),
+                ("*重要なお知らせ*", "\uff0a重要なお知らせ\uff0a"),
+                ("_斜体テスト_", "\uff3f斜体テスト\uff3f"),
+                ("*_複合装飾_*", "\uff0a\uff3f複合装飾\uff3f\uff0a"),
+            ],
+        )
+
+        # 2 回目を適用しても変化しない（冪等である）こと
+        escaped_again, replacements_again = mu.escape_youtube_description_formatting(escaped)
+        self.assertEqual(escaped_again, escaped)
+        self.assertEqual(replacements_again, [])
+
+    def test_escape_preserves_urls_handles_hashtags_dates_and_bullets(self) -> None:
+        """URL・ハンドル・ハッシュタグ・日付・単語内ハイフン・箇条書き・区切り線が誤変換されないこと。"""
+        src = (
+            "配信日: 2026-11-29 / 型番 foo-bar-baz / 切り抜き-前編 と 切り抜き-後編\n"
+            "---\n"
+            "***\n"
+            "- 箇条書き項目1\n"
+            "- 箇条書き項目2\n"
+            "担当: @sample_user_1 / @sample__two / @sample-name-ch\n"
+            "▼元配信\n"
+            "https://www.youtube.com/watch?v=abc-def_ghi-123\n"
+            "https://docs.google.com/forms/d/e/1FAIpQL_SAMPLE-ID_01/viewform\n"
+            "#sample_tag_1 #sample-tag-2\n"
+        )
+        escaped, replacements = mu.escape_youtube_description_formatting(src)
+
+        self.assertEqual(escaped, src)
+        self.assertEqual(replacements, [])
+
+    def test_prepare_metadata_escapes_formatting_and_reports_in_dry_run(self) -> None:
+        """prepare_and_validate_metadata で自動エスケープが行われ、--dry-run レポートに変換前後が表示されること。"""
+        settings = self._settings_with_contact()
+        meta = {
+            "title": "テスト切り抜き #Shorts",
+            "description": (
+                "▼元チャンネル：サンプル。 -Sample-\n"
+                "https://www.youtube.com/channel/UC_SAMPLE_00000000000000\n\n"
+                "▼元配信\n"
+                "https://www.youtube.com/watch?v=VIDEO000004\n"
+            ),
+            "tags": ["テスト"],
+        }
+
+        res = mu.prepare_and_validate_metadata(meta, settings=settings, channel=SAMPLE_CHANNEL)
+        report = mu.format_metadata_report(res)
+
+        self.assertEqual(res.errors, [])
+        self.assertIn("▼元チャンネル：サンプル。 \u2010Sample\u2010", res.meta["description"])
+        self.assertNotIn("-Sample-", res.meta["description"])
+        self.assertEqual(res.escaped_formatting, [("-Sample-", "\u2010Sample\u2010")])
+        self.assertIn("書式誤発動防止 : -Sample- -> \u2010Sample\u2010", report)
+
+    def test_insecure_http_url_produces_validation_error(self) -> None:
+        """概要欄または通報先に平文の http:// URL が含まれる場合、URL を壊さず検証エラーで停止すること。"""
+        settings = self._settings_with_contact()
+        meta = {
+            "title": "非HTTPS URL テスト",
+            "description": (
+                "▼元配信\n"
+                "http://www.youtube.com/watch?v=VIDEO-000005\n"
+                "参考: http://example.com/foo-bar-\n"
+            ),
+            "tags": [],
+        }
+
+        res = mu.prepare_and_validate_metadata(meta, settings=settings, channel=SAMPLE_CHANNEL)
+
+        # URL 文字列自体は保護されて壊れないこと
+        self.assertIn("http://www.youtube.com/watch?v=VIDEO-000005", res.meta["description"])
+        self.assertIn("http://example.com/foo-bar-", res.meta["description"])
+        # 平文 HTTP URL の検証エラーが返ること
+        self.assertTrue(any("非 HTTPS URL エラー" in e for e in res.errors))
+        self.assertTrue(any("http://www.youtube.com/watch?v=VIDEO-000005" in e for e in res.errors))
+        self.assertTrue(any("http://example.com/foo-bar-" in e for e in res.errors))
+
 
 if __name__ == "__main__":
     unittest.main()

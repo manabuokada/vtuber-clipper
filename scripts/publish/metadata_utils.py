@@ -22,6 +22,25 @@ SOURCE_URL_RE = re.compile(
     re.IGNORECASE,
 )
 CHANNEL_ID_RE = re.compile(r"\bUC[A-Za-z0-9_-]{20,}\b")
+# 概要欄内で書式置換の対象外（保護）とするトークン（URL / ハッシュタグ / ハンドル）
+PROTECTED_DESC_TOKEN_RE = re.compile(
+    r"https?://[^\s　<>()「」『』【】]+"
+    r"|[#＃][^\s　#＃/／,、]+"
+    r"|(?<![A-Za-z0-9._%+-])@[A-Za-z0-9._-]+",
+    re.IGNORECASE,
+)
+# 平文 HTTP URL の検知（概要欄では https:// のみを許可し、http:// はエラー停止する）
+INSECURE_HTTP_URL_RE = re.compile(r"http://[^\s　<>()「」『』【】]+", re.IGNORECASE)
+# YouTube 概要欄で書式変換（取り消し線・太字・斜体）が発動する ASCII 記号と安全な置換文字
+YOUTUBE_FORMAT_ESCAPE_MAP = {
+    "-": "\u2010",  # HYPHEN (‐)
+    "*": "\uff0a",  # FULLWIDTH ASTERISK (＊)
+    "_": "\uff3f",  # FULLWIDTH LOW LINE (＿)
+}
+# 同一行内で単語文字（_ を除く英数字・日本語文字）以外に囲まれた -word- / *word* / _word_ を検知する
+YOUTUBE_FORMAT_PATTERN_RE = re.compile(
+    r"(?<![^\W_])(?P<mark>[-*_])(?P<body>[^\s　\n]|[^\s　\n][^\n]*?[^\s　\n])(?P=mark)(?![^\W_])"
+)
 
 
 @dataclass
@@ -37,6 +56,7 @@ class MetadataResult:
     added_tags: list[str] = field(default_factory=list)
     trimmed_tags: list[str] = field(default_factory=list)
     added_hashtags: list[str] = field(default_factory=list)
+    escaped_formatting: list[tuple[str, str]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
@@ -67,6 +87,78 @@ def extract_hashtags(text: str) -> list[str]:
             seen.add(key)
             result.append(norm)
     return result
+
+
+def _escape_single_match(text: str) -> str:
+    """単一マッチ片に対し、入れ子・連続記号（例: *_Sample_*, --Sample--）を含めて収束するまで記号置換する。"""
+    current = text
+    for _ in range(10):
+
+        def _repl_inner(m: re.Match[str]) -> str:
+            mark = m.group("mark")
+            body = m.group("body")
+            if body.strip(mark + " \t　") == "":
+                return m.group(0)
+            esc = YOUTUBE_FORMAT_ESCAPE_MAP[mark]
+            return f"{esc}{body}{esc}"
+
+        updated = YOUTUBE_FORMAT_PATTERN_RE.sub(_repl_inner, current)
+        if updated == current:
+            break
+        current = updated
+    return current
+
+
+def escape_youtube_description_formatting(description: str) -> tuple[str, list[tuple[str, str]]]:
+    """YouTube 概要欄の書式誤発動（-取り消し線- / *太字* / _斜体_）を Unicode 類似記号へ置換して防止する。
+
+    URL・ハッシュタグ・ハンドルは保護対象として変換せずそのまま維持する。
+    """
+    text = str(description or "")
+    if not text:
+        return text, []
+
+    replacements: list[tuple[str, str]] = []
+    out_parts: list[str] = []
+    last_idx = 0
+
+    def _process_plain_chunk(chunk: str) -> str:
+        def _repl(m: re.Match[str]) -> str:
+            mark = m.group("mark")
+            body = m.group("body")
+            if body.strip(mark + " \t　") == "":
+                return m.group(0)
+            orig = m.group(0)
+            escaped = _escape_single_match(orig)
+            if escaped != orig:
+                replacements.append((orig, escaped))
+            return escaped
+
+        return YOUTUBE_FORMAT_PATTERN_RE.sub(_repl, chunk)
+
+    for token_match in PROTECTED_DESC_TOKEN_RE.finditer(text):
+        start, end = token_match.span()
+        if start > last_idx:
+            out_parts.append(_process_plain_chunk(text[last_idx:start]))
+        out_parts.append(token_match.group(0))
+        last_idx = end
+
+    if last_idx < len(text):
+        out_parts.append(_process_plain_chunk(text[last_idx:]))
+
+    return "".join(out_parts), replacements
+
+
+def find_insecure_http_urls(text: str) -> list[str]:
+    """テキスト内に含まれる平文の http:// URL を出現順に重複排除して返す。"""
+    seen: set[str] = set()
+    urls: list[str] = []
+    for raw in INSECURE_HTTP_URL_RE.findall(text or ""):
+        key = raw.lower()
+        if key not in seen:
+            seen.add(key)
+            urls.append(raw)
+    return urls
 
 
 def calc_youtube_tags_chars(tags: list[str]) -> int:
@@ -254,16 +346,27 @@ def prepare_and_validate_metadata(
         updated["description"] = desc
         contact_notice_added = True
 
+    # YouTube 概要欄の書式誤発動（-取り消し線- / *太字* / _斜体_）を自動エスケープ
+    desc, escaped_formatting = escape_youtube_description_formatting(desc)
+    updated["description"] = desc
+
     final_hashtags = extract_hashtags(desc)
     if len(final_hashtags) > max_desc_hashtags:
         warnings.append(
             f"概要欄ハッシュタグ数が推奨上限 ({max_desc_hashtags} 件) を超過しています: 現在 {len(final_hashtags)} 件"
         )
 
-    # 必須項目チェック（解決できない場合はエラー停止）
+    # 必須項目・安全性チェック（解決できない場合はエラー停止）
     title = str(updated.get("title") or "").strip()
     if not title:
         errors.append("必須項目エラー: タイトル（title）が空です。")
+
+    insecure_http_urls = find_insecure_http_urls(desc)
+    if insecure_http_urls:
+        errors.append(
+            "非 HTTPS URL エラー: 概要欄に平文の http:// URL が含まれています（https:// を使用してください）: "
+            + ", ".join(insecure_http_urls)
+        )
 
     if not SOURCE_URL_RE.search(desc):
         errors.append(
@@ -289,6 +392,7 @@ def prepare_and_validate_metadata(
         added_tags=added_tags,
         trimmed_tags=trimmed_tags,
         added_hashtags=added_hashtags,
+        escaped_formatting=escaped_formatting,
         warnings=warnings,
         errors=errors,
     )
@@ -318,6 +422,9 @@ def format_metadata_report(result: MetadataResult, *, max_tags_chars: int = 500)
         lines.append(f"自動補完タグ   : {', '.join(result.added_tags)}")
     if result.added_hashtags:
         lines.append(f"自動補完#タグ  : {' '.join(result.added_hashtags)}")
+    if result.escaped_formatting:
+        formatted_pairs = ", ".join(f"{before} -> {after}" for before, after in result.escaped_formatting)
+        lines.append(f"書式誤発動防止 : {formatted_pairs}")
     for w in result.warnings:
         lines.append(f"[WARN] {w}")
     for e in result.errors:
