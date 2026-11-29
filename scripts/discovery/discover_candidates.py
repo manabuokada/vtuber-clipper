@@ -26,10 +26,13 @@ if str(BASE_DIR) not in sys.path:
 from scripts.common.runtime import resolve_ytdlp_executable  # noqa: E402
 from scripts.common.settings import (  # noqa: E402
     DEFAULT_SETTINGS_PATH,
+    LEGACY_UPLOAD_CONFIG_PATH,
     load_settings,
     matches_subscriber_bounds,
     resolve_discovery_config,
+    resolve_notification_urls,
 )
+from scripts.publish.notify_alert import send_alert  # noqa: E402
 
 CHANNELS_PATH = BASE_DIR / "config" / "channels.yaml"
 CANDIDATES_PATH = BASE_DIR / "config" / "candidates.yaml"
@@ -96,12 +99,25 @@ def save_yaml(path: Path, data: dict):
     )
 
 
-def flat_search(query: str) -> list[dict]:
-    p = subprocess.run(
-        [resolve_ytdlp_executable(), "--flat-playlist", "--dump-json", "--no-warnings", query],
-        capture_output=True,
-        text=True,
-    )
+def flat_search(query: str, *, timeout: int = 45) -> tuple[list[dict], str | None]:
+    """yt-dlp でフラット検索を実行し、(結果一覧, エラー理由または None) を返す。"""
+    try:
+        p = subprocess.run(
+            [resolve_ytdlp_executable(), "--flat-playlist", "--dump-json", "--no-warnings", query],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return [], f"timeout ({timeout}s)"
+    except OSError as e:
+        return [], f"os_error: {e}"
+
+    if p.returncode != 0:
+        detail = (p.stderr or p.stdout or f"exit {p.returncode}").strip().splitlines()
+        msg = detail[-1][:180] if detail else f"exit {p.returncode}"
+        return [], f"yt-dlp error (exit {p.returncode}): {msg}"
+
     items = []
     for line in p.stdout.splitlines():
         if not line.strip():
@@ -110,7 +126,33 @@ def flat_search(query: str) -> list[dict]:
             items.append(json.loads(line))
         except Exception:
             pass
-    return items
+    return items, None
+
+
+def notify_search_failures(
+    failures: list[tuple[str, str]],
+    *,
+    total_queries: int,
+    alert_url: str | None,
+    no_notify: bool = False,
+) -> bool:
+    """候補探索でタイムアウト・検索失敗が発生した場合に 1 通の集約アラートを送信する。"""
+    if not failures or no_notify or not alert_url:
+        return False
+    severity = "error" if len(failures) >= total_queries and total_queries > 0 else "warning"
+    lines = [f"候補探索クエリ {total_queries} 件中 {len(failures)} 件でタイムアウト／検索エラーが発生しました。"]
+    for q, err in failures[:10]:
+        lines.append(f"- {q[:80]}: {err[:140]}")
+    if len(failures) > 10:
+        lines.append(f"...他 {len(failures) - 10} 件")
+    return send_alert(
+        alert_url,
+        title="候補探索でタイムアウト／検索エラー発生",
+        message="\n".join(lines),
+        severity=severity,
+        action_hint="ネットワーク状況および yt-dlp バージョンを確認してください。",
+        source="discover_candidates.py",
+    )
 
 
 def inspect_video(video_id: str) -> dict | None:
@@ -184,6 +226,8 @@ def main():
         default=None,
         help="『切り抜き大歓迎/OK』等の明示文言を必須にする",
     )
+    parser.add_argument("--alert-url", default=None, help="異常通知先 Webhook URL（未指定時は settings.yaml から解決）")
+    parser.add_argument("--no-notify", action="store_true", help="タイムアウト・エラー時の Webhook 通知をスキップ")
     args = parser.parse_args()
 
     settings = load_settings(args.settings)
@@ -198,6 +242,11 @@ def main():
         min_date=args.min_date,
         require_strong_welcome=args.require_strong_welcome,
     )
+    alert_url = resolve_notification_urls(
+        settings,
+        legacy_upload_config_path=LEGACY_UPLOAD_CONFIG_PATH,
+        cli_alert_url=args.alert_url,
+    )["alert_webhook_url"]
     exclude_pattern = build_exclude_pattern(cfg["extra_exclude_keywords"])
 
     if cfg["mode"] == "newcomer":
@@ -216,10 +265,24 @@ def main():
         f"非公開許可:{cfg['allow_unknown_subscribers']}, 歓迎必須:{cfg['require_strong_welcome']}）..."
     )
     raw_entries = []
+    search_failures: list[tuple[str, str]] = []
     with ThreadPoolExecutor(max_workers=len(queries)) as ex:
-        futs = [ex.submit(flat_search, q) for q in queries]
-        for f in as_completed(futs):
-            raw_entries.extend(f.result())
+        fut_to_query = {ex.submit(flat_search, q): q for q in queries}
+        for f in as_completed(fut_to_query):
+            q = fut_to_query[f]
+            items, err = f.result()
+            if err:
+                search_failures.append((q, err))
+                print(f"[警告] 検索失敗 ({q}): {err}", file=sys.stderr)
+            raw_entries.extend(items)
+
+    if search_failures:
+        notify_search_failures(
+            search_failures,
+            total_queries=len(queries),
+            alert_url=alert_url,
+            no_notify=args.no_notify,
+        )
 
     # Deduplicate by channel_id (or uploader) and pre-filter
     to_inspect = []

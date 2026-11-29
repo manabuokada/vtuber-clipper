@@ -26,10 +26,13 @@ if str(BASE_DIR) not in sys.path:
 from scripts.common.runtime import resolve_ytdlp_executable  # noqa: E402
 from scripts.common.settings import (  # noqa: E402
     DEFAULT_SETTINGS_PATH,
+    LEGACY_UPLOAD_CONFIG_PATH,
     load_settings,
     matches_subscriber_bounds,
+    resolve_notification_urls,
     resolve_saturation_config,
 )
+from scripts.publish.notify_alert import send_alert  # noqa: E402
 
 CANDIDATES_PATH = BASE_DIR / "config" / "candidates.yaml"
 JST = timezone(timedelta(hours=9))
@@ -50,13 +53,25 @@ def clean_name(name: str) -> str:
     return s or raw
 
 
-def flat_yt_search(query: str, limit: int = 25) -> list[dict]:
-    p = subprocess.run(
-        [resolve_ytdlp_executable(), "--flat-playlist", "--dump-json", "--no-warnings", f"ytsearch{limit}:{query}"],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+def flat_yt_search(query: str, limit: int = 25, *, timeout: int = 30) -> tuple[list[dict], str | None]:
+    """yt-dlp でフラット検索を行い、(検索結果一覧, エラー理由または None) を返す。"""
+    try:
+        p = subprocess.run(
+            [resolve_ytdlp_executable(), "--flat-playlist", "--dump-json", "--no-warnings", f"ytsearch{limit}:{query}"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return [], f"timeout ({timeout}s): {query}"
+    except OSError as e:
+        return [], f"os_error: {e}"
+
+    if p.returncode != 0:
+        detail = (p.stderr or p.stdout or f"exit {p.returncode}").strip().splitlines()
+        msg = detail[-1][:180] if detail else f"exit {p.returncode}"
+        return [], f"yt-dlp error (exit {p.returncode}): {msg}"
+
     items = []
     for line in p.stdout.splitlines():
         if not line.strip():
@@ -65,13 +80,14 @@ def flat_yt_search(query: str, limit: int = 25) -> list[dict]:
             items.append(json.loads(line))
         except Exception:
             pass
-    return items
+    return items, None
 
 
 GENERIC_TAGS = {"#切り抜き", "#切り抜き動画", "#vtuber", "#新人vtuber", "#個人勢vtuber"}
 
 
-def check_one(cand: dict, threshold: int) -> dict:
+def check_one(cand: dict, threshold: int) -> tuple[dict, str | None]:
+    """候補 1 件の第三者切り抜き件数を調査する。検索失敗時は既存データを 0 件で上書きせず保護する。"""
     cid = cand["id"]
     short_name = clean_name(cand["name"])
     raw_tag = cand.get("clip_tag")
@@ -84,9 +100,13 @@ def check_one(cand: dict, threshold: int) -> dict:
 
     third_party_ids: dict[str, dict] = {}
     self_ids: dict[str, dict] = {}
+    errors: list[str] = []
 
-    for qtype, q in queries:
-        items = flat_yt_search(q, limit=25)
+    for _qtype, q in queries:
+        items, err = flat_yt_search(q, limit=25)
+        if err:
+            errors.append(err)
+            continue
         for it in items:
             vid = it.get("id")
             if not vid:
@@ -122,15 +142,38 @@ def check_one(cand: dict, threshold: int) -> dict:
             else:
                 third_party_ids[vid] = entry
 
+    now_iso = datetime.now(JST).isoformat()
+    yt_search_q = clip_tag if clip_tag else f"{short_name} 切り抜き"
+    x_search_q = clip_tag if clip_tag else f"{short_name} 切り抜き"
+
+    if errors:
+        joined_err = "; ".join(errors)
+        existing = cand.get("clip_saturation")
+        if isinstance(existing, dict) and existing.get("third_party_clip_count") is not None:
+            # 通信失敗時は既存の有効な調査結果を 0 件で破壊せず保持する
+            existing["last_failed_at"] = now_iso
+            existing["last_check_error"] = joined_err
+        else:
+            cand["clip_saturation"] = {
+                "checked_at": now_iso,
+                "threshold": threshold,
+                "third_party_clip_count": None,
+                "self_clip_count": None,
+                "status": "check_failed",
+                "yt_search_url": f"https://www.youtube.com/results?search_query={quote(yt_search_q)}",
+                "x_search_url": f"https://x.com/search?q={quote(x_search_q)}&f=live",
+                "sample_third_party_clips": [],
+                "last_failed_at": now_iso,
+                "last_check_error": joined_err,
+            }
+        return cand, joined_err
+
     tp_count = len(third_party_ids)
     self_count = len(self_ids)
     saturated = tp_count >= threshold
 
-    yt_search_q = clip_tag if clip_tag else f"{short_name} 切り抜き"
-    x_search_q = clip_tag if clip_tag else f"{short_name} 切り抜き"
-
     cand["clip_saturation"] = {
-        "checked_at": datetime.now(JST).isoformat(),
+        "checked_at": now_iso,
         "threshold": threshold,
         "third_party_clip_count": tp_count,
         "self_clip_count": self_count,
@@ -139,7 +182,35 @@ def check_one(cand: dict, threshold: int) -> dict:
         "x_search_url": f"https://x.com/search?q={quote(x_search_q)}&f=live",
         "sample_third_party_clips": list(third_party_ids.values())[:3],
     }
-    return cand
+    return cand, None
+
+
+def notify_saturation_failures(
+    failures: list[tuple[str, str]],
+    *,
+    total_targets: int,
+    alert_url: str | None,
+    no_notify: bool = False,
+) -> bool:
+    """競合チェックでタイムアウト・検索失敗が発生した場合に 1 通の集約アラートを送信する。"""
+    if not failures or no_notify or not alert_url:
+        return False
+    severity = "error" if len(failures) >= total_targets and total_targets > 0 else "warning"
+    lines = [
+        f"競合チェック対象 {total_targets} 件中 {len(failures)} 件で検索失敗／タイムアウトが発生しました（既存データは 0 件上書きせず保護済み）。"
+    ]
+    for name, err in failures[:10]:
+        lines.append(f"- {name}: {err[:160]}")
+    if len(failures) > 10:
+        lines.append(f"...他 {len(failures) - 10} 件")
+    return send_alert(
+        alert_url,
+        title="切り抜き競合チェックでタイムアウト／検索エラー発生",
+        message="\n".join(lines),
+        severity=severity,
+        action_hint="ネットワーク状況・yt-dlp バージョンを確認し、必要に応じて check_clip_saturation.py を再実行してください。",
+        source="check_clip_saturation.py",
+    )
 
 
 def main():
@@ -159,6 +230,8 @@ def main():
         default=None,
         help="登録者数が非公開/不明（null）の候補を対象に含めるか",
     )
+    parser.add_argument("--alert-url", default=None, help="異常通知先 Webhook URL（未指定時は settings.yaml から解決）")
+    parser.add_argument("--no-notify", action="store_true", help="タイムアウト・エラー時の Webhook 通知をスキップ")
     args = parser.parse_args()
 
     settings = load_settings(args.settings)
@@ -169,9 +242,21 @@ def main():
         min_subscribers=args.min_subs,
         allow_unknown_subscribers=args.allow_unknown_subs,
     )
+    alert_url = resolve_notification_urls(
+        settings,
+        legacy_upload_config_path=LEGACY_UPLOAD_CONFIG_PATH,
+        cli_alert_url=args.alert_url,
+    )["alert_webhook_url"]
 
-    data = yaml.safe_load(CANDIDATES_PATH.read_text(encoding="utf-8"))
-    cands = data.get("candidates", [])
+    if not CANDIDATES_PATH.exists():
+        print(f"[注意] 候補ファイルが見つかりません: {CANDIDATES_PATH}", file=sys.stderr)
+        return
+
+    data = yaml.safe_load(CANDIDATES_PATH.read_text(encoding="utf-8")) or {}
+    if not isinstance(data, dict):
+        print(f"[エラー] 候補ファイルの形式が不正です: {CANDIDATES_PATH}", file=sys.stderr)
+        sys.exit(1)
+    cands = data.get("candidates") or []
     targets = [
         c
         for c in cands
@@ -183,8 +268,12 @@ def main():
         )
     ]
 
+    failures: list[tuple[str, str]] = []
     with ThreadPoolExecutor(max_workers=6) as ex:
-        list(ex.map(lambda c: check_one(c, cfg["threshold"]), targets))
+        results = list(ex.map(lambda c: check_one(c, cfg["threshold"]), targets))
+    for cand, err in results:
+        if err:
+            failures.append((f"{cand.get('name')} ({cand.get('handle')})", err))
 
     CANDIDATES_PATH.write_text(
         yaml.safe_dump(data, allow_unicode=True, sort_keys=False, width=120),
@@ -197,13 +286,32 @@ def main():
     )
     for c in targets:
         s = c["clip_saturation"]
-        mark = "除外推奨" if s["status"] == "saturated_exclude" else "OK(少)"
+        status = s.get("status")
+        if status == "check_failed":
+            mark = "取得失敗"
+        elif status == "saturated_exclude":
+            mark = "除外推奨"
+        else:
+            mark = "OK(少)"
+        tp_label = f"{s['third_party_clip_count']}件" if s.get("third_party_clip_count") is not None else "取得失敗"
+        self_label = f"{s['self_clip_count']}件" if s.get("self_clip_count") is not None else "-"
         print(
             f"[{mark}] {c['name']} ({c['handle']}) | 登録者:{c['subscribers']} | "
-            f"タグ:{c.get('clip_tag')} | 第三者:{s['third_party_clip_count']}件 / 本人:{s['self_clip_count']}件"
+            f"タグ:{c.get('clip_tag')} | 第三者:{tp_label} / 本人:{self_label}"
         )
+        if s.get("last_check_error"):
+            print(f"   [WARN] 直近エラー: {s['last_check_error'][:140]}")
         print(f"   YouTube検索: {s['yt_search_url']}")
         print(f"   Xタグ検索  : {s['x_search_url']}")
+
+    if failures:
+        print(f"\n[警告] 競合チェックで {len(failures)}/{len(targets)} 件の検索失敗・タイムアウトが発生しました。", file=sys.stderr)
+        notify_saturation_failures(
+            failures,
+            total_targets=len(targets),
+            alert_url=alert_url,
+            no_notify=args.no_notify,
+        )
 
 
 if __name__ == "__main__":

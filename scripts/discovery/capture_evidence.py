@@ -293,16 +293,24 @@ def capture_one(cand: dict) -> dict:
     ev_dir.mkdir(parents=True, exist_ok=True)
 
     video_url = cand["sample_video"]["url"]
-    p = subprocess.run(
-        [resolve_ytdlp_executable(), "--dump-single-json", "--skip-download", "--no-warnings", "--no-playlist", video_url],
-        capture_output=True,
-        text=True,
-        timeout=35,
-    )
+    try:
+        p = subprocess.run(
+            [resolve_ytdlp_executable(), "--dump-single-json", "--skip-download", "--no-warnings", "--no-playlist", video_url],
+            capture_output=True,
+            text=True,
+            timeout=35,
+        )
+    except subprocess.TimeoutExpired:
+        return {"error": f"yt-dlp timeout (35s) for {video_url}", "channel": cand["name"]}
+    except OSError as e:
+        return {"error": f"yt-dlp os_error for {video_url}: {e}", "channel": cand["name"]}
     if p.returncode != 0 or not p.stdout.strip():
         return {"error": f"yt-dlp failed for {video_url}", "channel": cand["name"]}
 
-    meta = json.loads(p.stdout)
+    try:
+        meta = json.loads(p.stdout)
+    except json.JSONDecodeError as e:
+        return {"error": f"invalid JSON from yt-dlp for {video_url}: {e}", "channel": cand["name"]}
     desc = meta.get("description") or ""
     desc_bytes = desc.encode("utf-8")
     desc_path = ev_dir / "video_description.txt"
@@ -359,8 +367,15 @@ def main():
     parser.add_argument("--all-strong", action="store_true", help="strong_welcome または explicit_clip_ok な小規模候補を全取得")
     args = parser.parse_args()
 
-    data = yaml.safe_load(CANDIDATES_PATH.read_text(encoding="utf-8"))
-    cands = data.get("candidates", [])
+    if not CANDIDATES_PATH.exists():
+        print(f"[エラー] 候補ファイルが見つかりません: {CANDIDATES_PATH}", file=sys.stderr)
+        sys.exit(1)
+
+    data = yaml.safe_load(CANDIDATES_PATH.read_text(encoding="utf-8")) or {}
+    if not isinstance(data, dict):
+        print(f"[エラー] 候補ファイルの形式が不正です: {CANDIDATES_PATH}", file=sys.stderr)
+        sys.exit(1)
+    cands = data.get("candidates") or []
 
     selected = []
     if args.all_strong:
