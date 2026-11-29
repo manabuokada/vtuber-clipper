@@ -20,6 +20,16 @@ import sys
 import yaml
 
 BASE_DIR = Path(__file__).resolve().parents[2]
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from scripts.common.settings import (  # noqa: E402
+    DEFAULT_SETTINGS_PATH,
+    load_settings,
+    matches_subscriber_bounds,
+    resolve_discovery_config,
+)
+
 CHANNELS_PATH = BASE_DIR / "config" / "channels.yaml"
 CANDIDATES_PATH = BASE_DIR / "config" / "candidates.yaml"
 
@@ -138,19 +148,60 @@ def extract_x_handles(desc: str) -> list[str]:
     return handles
 
 
+def build_exclude_pattern(extra_keywords: list[str] | None = None) -> re.Pattern[str]:
+    """既定の除外正規表現に、設定ファイルで追加された除外キーワードを結合する。"""
+    cleaned = [k.strip() for k in (extra_keywords or []) if k and k.strip()]
+    if not cleaned:
+        return EXCLUDE_PATTERN
+    extra_expr = "|".join(re.escape(k) for k in cleaned)
+    return re.compile(f"(?:{EXCLUDE_PATTERN.pattern})|(?:{extra_expr})", re.IGNORECASE)
+
+
 def main():
     parser = argparse.ArgumentParser(description="切り抜き許可済み新人・個人勢VTuber候補を探索")
-    parser.add_argument("--mode", choices=["default", "newcomer", "micro_debut"], default="default", help="探索モード")
-    parser.add_argument("--max-inspect", type=int, default=24, help="詳細確認する最大動画数")
-    parser.add_argument("--workers", type=int, default=6, help="並列数")
-    parser.add_argument("--max-subs", type=int, default=50000, help="登録者数上限（新人・個人勢向け）")
-    parser.add_argument("--min-date", default="", help="アップロード日下限 YYYYMMDD")
-    parser.add_argument("--require-strong-welcome", action="store_true", help="『切り抜き大歓迎/OK』等の明示文言を必須にする")
+    parser.add_argument(
+        "--settings",
+        type=Path,
+        default=DEFAULT_SETTINGS_PATH,
+        help="全体設定ファイル（デフォルト: config/settings.yaml）",
+    )
+    parser.add_argument("--mode", choices=["default", "newcomer", "micro_debut"], default=None, help="探索モード")
+    parser.add_argument("--max-inspect", type=int, default=None, help="詳細確認する最大動画数")
+    parser.add_argument("--workers", type=int, default=None, help="並列数")
+    parser.add_argument("--max-subs", type=int, default=None, help="登録者数上限（新人・個人勢向け）")
+    parser.add_argument("--min-subs", type=int, default=None, help="登録者数下限")
+    parser.add_argument(
+        "--allow-unknown-subs",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="登録者数が非公開/不明（null）のチャンネルを許可するか",
+    )
+    parser.add_argument("--min-date", default=None, help="アップロード日下限 YYYYMMDD")
+    parser.add_argument(
+        "--require-strong-welcome",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="『切り抜き大歓迎/OK』等の明示文言を必須にする",
+    )
     args = parser.parse_args()
 
-    if args.mode == "newcomer":
+    settings = load_settings(args.settings)
+    cfg = resolve_discovery_config(
+        settings,
+        mode=args.mode,
+        max_inspect=args.max_inspect,
+        workers=args.workers,
+        max_subscribers=args.max_subs,
+        min_subscribers=args.min_subs,
+        allow_unknown_subscribers=args.allow_unknown_subs,
+        min_date=args.min_date,
+        require_strong_welcome=args.require_strong_welcome,
+    )
+    exclude_pattern = build_exclude_pattern(cfg["extra_exclude_keywords"])
+
+    if cfg["mode"] == "newcomer":
         queries = NEWCOMER_QUERIES
-    elif args.mode == "micro_debut":
+    elif cfg["mode"] == "micro_debut":
         queries = MICRO_DEBUT_QUERIES
     else:
         queries = DEFAULT_QUERIES
@@ -159,7 +210,10 @@ def main():
     cand_data = load_yaml(CANDIDATES_PATH, "candidates")
     known_ids = {c["id"] for c in ch_data["channels"]} | {c["id"] for c in cand_data["candidates"]}
 
-    print(f"1) YouTube 検索（mode={args.mode}, 軽量フラット一覧取得）...")
+    print(
+        f"1) YouTube 検索（mode={cfg['mode']}, 登録者:{cfg['min_subscribers']}〜{cfg['max_subscribers']}, "
+        f"非公開許可:{cfg['allow_unknown_subscribers']}, 歓迎必須:{cfg['require_strong_welcome']}）..."
+    )
     raw_entries = []
     with ThreadPoolExecutor(max_workers=len(queries)) as ex:
         futs = [ex.submit(flat_search, q) for q in queries]
@@ -177,19 +231,19 @@ def main():
         dur = e.get("duration") or 0
         if not vid or cid in seen_ch:
             continue
-        if EXCLUDE_PATTERN.search(f"{ch_name} {title}"):
+        if exclude_pattern.search(f"{ch_name} {title}"):
             continue
         # Prefer actual streams / talks (>= 3 min) rather than 30s promo shorts
         if dur and dur < 180:
             continue
         seen_ch.add(cid)
         to_inspect.append((vid, ch_name, title))
-        if len(to_inspect) >= args.max_inspect:
+        if len(to_inspect) >= cfg["max_inspect"]:
             break
 
     print(f"2) 候補チャンネル {len(to_inspect)} 件の詳細・概要欄を並列チェック中...")
     new_candidates = []
-    with ThreadPoolExecutor(max_workers=args.workers) as ex:
+    with ThreadPoolExecutor(max_workers=cfg["workers"]) as ex:
         fut_map = {ex.submit(inspect_video, vid): (vid, ch, ti) for vid, ch, ti in to_inspect}
         for f in as_completed(fut_map):
             try:
@@ -206,11 +260,16 @@ def main():
             desc = d.get("description") or ""
             subs = d.get("channel_follower_count")
 
-            if EXCLUDE_PATTERN.search(f"{ch_name} {title}"):
+            if exclude_pattern.search(f"{ch_name} {title}"):
                 continue
-            if subs and subs > args.max_subs:
+            if not matches_subscriber_bounds(
+                subs,
+                max_subscribers=cfg["max_subscribers"],
+                min_subscribers=cfg["min_subscribers"],
+                allow_unknown_subscribers=cfg["allow_unknown_subscribers"],
+            ):
                 continue
-            if args.min_date and (d.get("upload_date") or "") < args.min_date:
+            if cfg["min_date"] and (d.get("upload_date") or "") < cfg["min_date"]:
                 continue
 
             clip_lines = [l.strip() for l in desc.splitlines() if CLIP_LINE_PATTERN.search(l)]
@@ -222,7 +281,7 @@ def main():
 
             explicit_ok = bool(POSITIVE_PERMISSION_PATTERN.search(joined))
             strong_welcome = bool(STRONG_WELCOME_PATTERN.search(joined))
-            if args.require_strong_welcome and not strong_welcome:
+            if cfg["require_strong_welcome"] and not strong_welcome:
                 continue
             has_ja_subs = "ja" in (d.get("subtitles") or {}) or "ja" in (d.get("automatic_captions") or {})
             has_live_chat = "live_chat" in (d.get("subtitles") or {})
