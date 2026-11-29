@@ -14,7 +14,7 @@ BASE_DIR = Path(__file__).resolve().parents[2]
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
-from scripts.common.settings import resolve_metadata_config  # noqa: E402
+from scripts.common.settings import resolve_contact_config, resolve_metadata_config  # noqa: E402
 
 HASHTAG_RE = re.compile(r"[#＃][^\s　#＃/／,、]+")
 SOURCE_URL_RE = re.compile(
@@ -32,6 +32,8 @@ class MetadataResult:
     tags_total_chars: int
     hashtag_count: int
     matched_channel: dict[str, Any] | None = None
+    contact_url: str = ""
+    contact_notice_added: bool = False
     added_tags: list[str] = field(default_factory=list)
     trimmed_tags: list[str] = field(default_factory=list)
     added_hashtags: list[str] = field(default_factory=list)
@@ -229,6 +231,29 @@ def prepare_and_validate_metadata(
         desc = f"{desc.rstrip()}\n\n{suffix}" if desc.strip() else suffix
         updated["description"] = desc
 
+    # 外部向け通報先（contact.url）の必須検証および概要欄への自動追記
+    ccfg = resolve_contact_config(settings)
+    contact_url = ccfg["url"]
+    contact_notice_added = False
+    if not contact_url:
+        if ccfg["require_on_upload"]:
+            errors.append(
+                "必須通報先エラー: 外部向け通報先（contact.url）が未設定です。"
+                "config/settings.yaml の contact.url に専用 Google フォーム URL を設定してください。"
+            )
+        else:
+            warnings.append("外部向け通報先（contact.url）が未設定です。")
+    elif contact_url not in desc:
+        template = ccfg["notice_template"]
+        notice = (
+            template.format(contact_url=contact_url)
+            if "{contact_url}" in template
+            else f"{template}\n{contact_url}"
+        ).strip()
+        desc = f"{desc.rstrip()}\n\n{notice}" if desc.strip() else notice
+        updated["description"] = desc
+        contact_notice_added = True
+
     final_hashtags = extract_hashtags(desc)
     if len(final_hashtags) > max_desc_hashtags:
         warnings.append(
@@ -259,6 +284,8 @@ def prepare_and_validate_metadata(
         tags_total_chars=tags_total_chars,
         hashtag_count=len(final_hashtags),
         matched_channel=channel,
+        contact_url=contact_url,
+        contact_notice_added=contact_notice_added,
         added_tags=added_tags,
         trimmed_tags=trimmed_tags,
         added_hashtags=added_hashtags,
@@ -275,10 +302,15 @@ def format_metadata_report(result: MetadataResult, *, max_tags_chars: int = 500)
         else "(未特定 / 汎用チェック)"
     )
     clip_tag_label = (result.matched_channel or {}).get("clip_tag") or "(なし)"
+    if result.contact_url:
+        contact_status = "設定済み（概要欄へ自動追記）" if result.contact_notice_added else "設定済み（記載あり）"
+    else:
+        contact_status = "未設定"
     lines = [
         "=== メタデータ・タグ検証結果 ===",
         f"対象チャンネル : {ch_label}",
         f"必須 clip_tag  : {clip_tag_label}",
+        f"通報窓口 URL   : {contact_status}",
         f"確定タグ数     : {len(result.meta.get('tags') or [])} 件 ({result.tags_total_chars}/{max_tags_chars} 文字)",
         f"概要欄タグ数   : {result.hashtag_count} 件",
     ]
