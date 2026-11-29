@@ -1,0 +1,35 @@
+# プロジェクト全体設定テンプレート
+# 実運用時はこのファイルを config/settings.yaml にコピーして編集してください（config/ 配下は .gitignore 対象）
+version: 1
+
+# 候補チャンネル探索設定（scripts/discovery/discover_candidates.py）
+discovery:
+  # 探索モード: default / newcomer / micro_debut
+  mode: micro_debut
+  # 登録者数上限（狙いたい規模帯に合わせて調整。例: 100 / 1000 / 5000）
+  max_subscribers: 5000
+  # 登録者数下限（0 で下限なし）
+  min_subscribers: 0
+  # 登録者数が非公開・不明（null）のチャンネルを候補に含めるか（false で除外）
+  allow_unknown_subscribers: false
+  # 概要欄に「切り抜き大歓迎 / OK」等の明示文言を必須にするか
+  require_strong_welcome: true
+  # 1回の実行で詳細確認する最大動画数
+  max_inspect: 24
+  # 並列チェック数
+  workers: 6
+  # アップロード日下限（YYYYMMDD 形式。空文字で制限なし）
+  min_date: ""
+  # 追加で除外したいキーワード（チャンネル名・動画タイトルに一致すると除外）
+  extra_exclude_keywords: []
+
+# 切り抜き競合度チェック設定（scripts/discovery/check_clip_saturation.py）
+saturation:
+  # 除外推奨とする第三者切り抜き件数のしきい値
+  threshold: 10
+  # 対象とする登録者数上限（null の場合は discovery.max_subscribers を継承）
+  max_subscribers: null
+  # 対象とする登録者数下限（null の場合は discovery.min_subscribers を継承）
+  min_subscribers: null
+  # 登録者数非公開チャンネルを対象に含めるか（null の場合は discovery.allow_unknown_subscribers を継承）
+  allow_unknown_subscribers: null

@@ -15,10 +15,21 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 from urllib.parse import quote
 import yaml
 
 BASE_DIR = Path(__file__).resolve().parents[2]
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from scripts.common.settings import (  # noqa: E402
+    DEFAULT_SETTINGS_PATH,
+    load_settings,
+    matches_subscriber_bounds,
+    resolve_saturation_config,
+)
+
 CANDIDATES_PATH = BASE_DIR / "config" / "candidates.yaml"
 JST = timezone(timedelta(hours=9))
 
@@ -125,23 +136,57 @@ def check_one(cand: dict, threshold: int) -> dict:
 
 def main():
     parser = argparse.ArgumentParser(description="切り抜き競合件数チェック")
-    parser.add_argument("--threshold", type=int, default=10, help="除外ライン（第三者切り抜き件数）")
-    parser.add_argument("--max-subs", type=int, default=2000, help="対象登録者数上限")
+    parser.add_argument(
+        "--settings",
+        type=Path,
+        default=DEFAULT_SETTINGS_PATH,
+        help="全体設定ファイル（デフォルト: config/settings.yaml）",
+    )
+    parser.add_argument("--threshold", type=int, default=None, help="除外ライン（第三者切り抜き件数）")
+    parser.add_argument("--max-subs", type=int, default=None, help="対象登録者数上限")
+    parser.add_argument("--min-subs", type=int, default=None, help="対象登録者数下限")
+    parser.add_argument(
+        "--allow-unknown-subs",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="登録者数が非公開/不明（null）の候補を対象に含めるか",
+    )
     args = parser.parse_args()
+
+    settings = load_settings(args.settings)
+    cfg = resolve_saturation_config(
+        settings,
+        threshold=args.threshold,
+        max_subscribers=args.max_subs,
+        min_subscribers=args.min_subs,
+        allow_unknown_subscribers=args.allow_unknown_subs,
+    )
 
     data = yaml.safe_load(CANDIDATES_PATH.read_text(encoding="utf-8"))
     cands = data.get("candidates", [])
-    targets = [c for c in cands if (c.get("subscribers") or 99999) <= args.max_subs]
+    targets = [
+        c
+        for c in cands
+        if matches_subscriber_bounds(
+            c.get("subscribers"),
+            max_subscribers=cfg["max_subscribers"],
+            min_subscribers=cfg["min_subscribers"],
+            allow_unknown_subscribers=cfg["allow_unknown_subscribers"],
+        )
+    ]
 
     with ThreadPoolExecutor(max_workers=6) as ex:
-        list(ex.map(lambda c: check_one(c, args.threshold), targets))
+        list(ex.map(lambda c: check_one(c, cfg["threshold"]), targets))
 
     CANDIDATES_PATH.write_text(
         yaml.safe_dump(data, allow_unicode=True, sort_keys=False, width=120),
         encoding="utf-8",
     )
 
-    print(f"=== 切り抜き競合チェック結果（除外ライン: 第三者 {args.threshold}件以上） ===")
+    print(
+        f"=== 切り抜き競合チェック結果（除外ライン: 第三者 {cfg['threshold']}件以上 / "
+        f"対象登録者: {cfg['min_subscribers']}〜{cfg['max_subscribers']}） ==="
+    )
     for c in targets:
         s = c["clip_saturation"]
         mark = "除外推奨" if s["status"] == "saturated_exclude" else "OK(少)"

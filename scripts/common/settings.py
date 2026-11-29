@@ -1,0 +1,166 @@
+"""ローカル運用設定（config/settings.yaml）の共通ローダーと解決ヘルパー。"""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from pathlib import Path
+from typing import Any
+import yaml
+
+BASE_DIR = Path(__file__).resolve().parents[2]
+DEFAULT_SETTINGS_PATH = BASE_DIR / "config" / "settings.yaml"
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "version": 1,
+    "discovery": {
+        "mode": "default",
+        "max_subscribers": 50000,
+        "min_subscribers": 0,
+        "allow_unknown_subscribers": False,
+        "require_strong_welcome": False,
+        "max_inspect": 24,
+        "workers": 6,
+        "min_date": "",
+        "extra_exclude_keywords": [],
+    },
+    "saturation": {
+        "threshold": 10,
+        "max_subscribers": None,  # 未指定時は discovery.max_subscribers を継承
+        "min_subscribers": None,  # 未指定時は discovery.min_subscribers を継承
+        "allow_unknown_subscribers": None,  # 未指定時は discovery.allow_unknown_subscribers を継承
+    },
+}
+
+
+def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """辞書を再帰的にマージして新しい辞書を返す（override 側が優先）。"""
+    merged = deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = deep_merge(merged[key], value)
+        else:
+            merged[key] = deepcopy(value)
+    return merged
+
+
+def load_settings(path: Path | None = None) -> dict[str, Any]:
+    """settings.yaml を読み込み、未定義項目をデフォルト値で補完して返す。"""
+    target = path or DEFAULT_SETTINGS_PATH
+    if not target.exists():
+        return deepcopy(DEFAULT_SETTINGS)
+    raw = yaml.safe_load(target.read_text(encoding="utf-8")) or {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"設定ファイルのトップレベルはマッピングである必要があります: {target}")
+    return deep_merge(DEFAULT_SETTINGS, raw)
+
+
+def _pick(cli_val: Any, cfg_val: Any, default_val: Any) -> Any:
+    """優先順位 CLI > settings.yaml > デフォルト で値を解決する。"""
+    if cli_val is not None:
+        return cli_val
+    if cfg_val is not None:
+        return cfg_val
+    return default_val
+
+
+def resolve_discovery_config(
+    settings: dict[str, Any],
+    *,
+    mode: str | None = None,
+    max_inspect: int | None = None,
+    workers: int | None = None,
+    max_subscribers: int | None = None,
+    min_subscribers: int | None = None,
+    allow_unknown_subscribers: bool | None = None,
+    min_date: str | None = None,
+    require_strong_welcome: bool | None = None,
+) -> dict[str, Any]:
+    """discover_candidates.py 用の実効設定を CLI > settings.yaml > デフォルト の順で解決する。"""
+    cfg = settings.get("discovery") or {}
+    defaults = DEFAULT_SETTINGS["discovery"]
+    raw_extra = cfg.get("extra_exclude_keywords") or []
+    extra_keywords = [str(k).strip() for k in raw_extra if str(k).strip()]
+    return {
+        "mode": _pick(mode, cfg.get("mode"), defaults["mode"]),
+        "max_inspect": int(_pick(max_inspect, cfg.get("max_inspect"), defaults["max_inspect"])),
+        "workers": int(_pick(workers, cfg.get("workers"), defaults["workers"])),
+        "max_subscribers": int(_pick(max_subscribers, cfg.get("max_subscribers"), defaults["max_subscribers"])),
+        "min_subscribers": int(_pick(min_subscribers, cfg.get("min_subscribers"), defaults["min_subscribers"])),
+        "allow_unknown_subscribers": bool(
+            _pick(
+                allow_unknown_subscribers,
+                cfg.get("allow_unknown_subscribers"),
+                defaults["allow_unknown_subscribers"],
+            )
+        ),
+        "min_date": str(_pick(min_date, cfg.get("min_date"), defaults["min_date"])),
+        "require_strong_welcome": bool(
+            _pick(
+                require_strong_welcome,
+                cfg.get("require_strong_welcome"),
+                defaults["require_strong_welcome"],
+            )
+        ),
+        "extra_exclude_keywords": extra_keywords,
+    }
+
+
+def resolve_saturation_config(
+    settings: dict[str, Any],
+    *,
+    threshold: int | None = None,
+    max_subscribers: int | None = None,
+    min_subscribers: int | None = None,
+    allow_unknown_subscribers: bool | None = None,
+) -> dict[str, Any]:
+    """check_clip_saturation.py 用の実効設定を解決する（未指定の登録者数条件は discovery を継承）。"""
+    disc_cfg = settings.get("discovery") or {}
+    sat_cfg = settings.get("saturation") or {}
+    disc_defaults = DEFAULT_SETTINGS["discovery"]
+    sat_defaults = DEFAULT_SETTINGS["saturation"]
+
+    inherited_max_subs = (
+        sat_cfg.get("max_subscribers")
+        if sat_cfg.get("max_subscribers") is not None
+        else disc_cfg.get("max_subscribers")
+    )
+    inherited_min_subs = (
+        sat_cfg.get("min_subscribers")
+        if sat_cfg.get("min_subscribers") is not None
+        else disc_cfg.get("min_subscribers")
+    )
+    inherited_allow_unknown = (
+        sat_cfg.get("allow_unknown_subscribers")
+        if sat_cfg.get("allow_unknown_subscribers") is not None
+        else disc_cfg.get("allow_unknown_subscribers")
+    )
+
+    return {
+        "threshold": int(_pick(threshold, sat_cfg.get("threshold"), sat_defaults["threshold"])),
+        "max_subscribers": int(_pick(max_subscribers, inherited_max_subs, disc_defaults["max_subscribers"])),
+        "min_subscribers": int(_pick(min_subscribers, inherited_min_subs, disc_defaults["min_subscribers"])),
+        "allow_unknown_subscribers": bool(
+            _pick(
+                allow_unknown_subscribers,
+                inherited_allow_unknown,
+                disc_defaults["allow_unknown_subscribers"],
+            )
+        ),
+    }
+
+
+def matches_subscriber_bounds(
+    subscribers: int | None,
+    *,
+    max_subscribers: int,
+    min_subscribers: int = 0,
+    allow_unknown_subscribers: bool = False,
+) -> bool:
+    """登録者数が設定された上限・下限（および非公開扱い）に収まるか判定する。"""
+    if subscribers is None:
+        return allow_unknown_subscribers
+    if subscribers < min_subscribers:
+        return False
+    if subscribers > max_subscribers:
+        return False
+    return True
