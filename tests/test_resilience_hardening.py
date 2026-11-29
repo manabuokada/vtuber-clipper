@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from unittest.mock import MagicMock
@@ -149,15 +150,33 @@ def test_build_shorts_get_duration_raises_clear_runtime_error(monkeypatch: pytes
         bs.get_duration(Path("missing_sample.mp4"))
 
 
-def test_render_clips_sanitize_drawtext_escapes_special_chars() -> None:
-    """render_clips.sanitize_drawtext が改行・制御文字および drawtext フィルタ特殊文字を安全化すること。"""
-    raw = "見出し1\n見出し2: 'テスト'; [タグ]\\終了\x00"
-    sanitized = rc.sanitize_drawtext(raw)
+def test_render_clips_generate_thumbnail_handles_quotes_and_commas(tmp_path: Path) -> None:
+    """render_clips.generate_thumbnail が単一引用符・カンマ・特殊記号入り見出し（It's, OK 等）でも正常生成できること。"""
+    sanitized = rc.sanitize_drawtext("It's, OK\n2行目\x00")
+    assert sanitized == "It's, OK 2行目"
 
-    assert "\n" not in sanitized
-    assert "\x00" not in sanitized
-    assert r"\:" in sanitized
-    assert r"\'" in sanitized
-    assert r"\;" in sanitized
-    assert r"\[" in sanitized and r"\]" in sanitized
-    assert r"\\" in sanitized
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg が未インストールのため実サムネイル生成確認をスキップ")
+
+    raw_mp4 = tmp_path / "dummy.mp4"
+    gen = subprocess.run(
+        [
+            "ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=15:duration=1",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(raw_mp4), "-loglevel", "error",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert gen.returncode == 0, gen.stderr
+
+    thumb_jpg = tmp_path / "thumbnail.jpg"
+    ok, err = rc.generate_thumbnail(
+        raw_mp4,
+        thumb_jpg,
+        headline="It's, OK: [テスト]; \\完了\n2行目",
+        font_path=rc.get_jp_font(),
+        mid_s=0.2,
+    )
+    assert ok is True, f"thumbnail generation failed: {err}"
+    assert thumb_jpg.exists() and thumb_jpg.stat().st_size > 0

@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 CLIPS_DIR = BASE_DIR / "work" / "clips"
@@ -32,17 +33,55 @@ def get_duration(path: Path) -> float:
 
 
 def sanitize_drawtext(text: str) -> str:
-    """ffmpeg drawtext フィルタへ安全に渡せるよう改行・制御文字・フィルタ特殊文字を正規化する。"""
+    """サムネイル見出し向けに改行・タブ・制御文字を 1 行の安全な文字列へ正規化する。"""
     cleaned = re.sub(r"[\r\n\t]+", " ", str(text or "")).strip()
-    cleaned = re.sub(r"[\x00-\x1f\x7f]", "", cleaned)
+    return re.sub(r"[\x00-\x1f\x7f]", "", cleaned)
+
+
+def escape_ffmpeg_filter_value(value: str) -> str:
+    """ffmpeg フィルタオプション値（ファイルパス等）の特殊文字をエスケープする。"""
     return (
-        cleaned.replace("\\", "\\\\")
+        str(value)
+        .replace("\\", "\\\\")
         .replace(":", "\\:")
         .replace("'", "\\'")
+        .replace(",", "\\,")
         .replace(";", "\\;")
         .replace("[", "\\[")
         .replace("]", "\\]")
     )
+
+
+def generate_thumbnail(
+    raw: Path,
+    thumb: Path,
+    *,
+    headline: str,
+    font_path: str,
+    mid_s: float,
+) -> tuple[bool, str]:
+    """見出しを一時テキストファイル（textfile=）経由で drawtext へ渡し、1280x720 サムネイルを生成する。"""
+    safe_headline = sanitize_drawtext(headline)
+    with tempfile.TemporaryDirectory(prefix="render_thumb_") as tmp_dir:
+        text_file = Path(tmp_dir) / "headline.txt"
+        text_file.write_text(safe_headline, encoding="utf-8")
+
+        font_opt = f"fontfile={escape_ffmpeg_filter_value(font_path)}:" if font_path else ""
+        textfile_opt = f"textfile={escape_ffmpeg_filter_value(str(text_file))}"
+        thumb_vf = (
+            f"scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,"
+            f"drawbox=x=0:y=0:w=1280:h=110:color=black@0.72:t=fill,"
+            f"drawtext={font_opt}expansion=none:{textfile_opt}:fontcolor=#FFE600:fontsize=40:"
+            f"borderw=4:bordercolor=#101010:x=(w-text_w)/2:y=34"
+        )
+        tr = subprocess.run(
+            ["ffmpeg", "-y", "-ss", f"{mid_s:.2f}", "-i", str(raw), "-vframes", "1", "-vf", thumb_vf, "-q:v", "2", str(thumb), "-loglevel", "error"],
+            capture_output=True,
+            text=True,
+        )
+        if tr.returncode != 0 or not thumb.exists() or thumb.stat().st_size == 0:
+            return False, (tr.stderr or f"exit {tr.returncode}").strip()[:200]
+    return True, ""
 
 
 def get_jp_font() -> str:
@@ -93,21 +132,15 @@ def render_one(clip_dir: Path, font_path: str) -> tuple[str, bool, str]:
         headline = t.replace("【新人VTuber切り抜き】", "").replace("【新人ご当地VTuber切り抜き】", "").split("【")[0].strip()[:26]
 
     mid_s = max(2.0, dur * 0.45)
-    safe_headline = sanitize_drawtext(headline)
-    safe_font = sanitize_drawtext(font_path)
-    thumb_vf = (
-        f"scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,"
-        f"drawbox=x=0:y=0:w=1280:h=110:color=black@0.72:t=fill,"
-        f"drawtext=fontfile='{safe_font}':expansion=none:text='{safe_headline}':fontcolor=#FFE600:fontsize=40:"
-        f"borderw=4:bordercolor=#101010:x=(w-text_w)/2:y=34"
+    thumb_ok, thumb_err = generate_thumbnail(
+        raw,
+        thumb,
+        headline=headline,
+        font_path=font_path,
+        mid_s=mid_s,
     )
-    tr = subprocess.run(
-        ["ffmpeg", "-y", "-ss", f"{mid_s:.2f}", "-i", str(raw), "-vframes", "1", "-vf", thumb_vf, "-q:v", "2", str(thumb), "-loglevel", "error"],
-        capture_output=True,
-        text=True,
-    )
-    if tr.returncode != 0 or not thumb.exists():
-        print(f"[警告] サムネイル生成に失敗しました ({handle}): {(tr.stderr or '').strip()[:200]}", file=sys.stderr)
+    if not thumb_ok:
+        print(f"[警告] サムネイル生成に失敗しました ({handle}): {thumb_err}", file=sys.stderr)
 
     size_mb = out.stat().st_size / (1024 * 1024)
     return handle, True, f"{size_mb:.1f} MB ({dur:.1f}s)"
