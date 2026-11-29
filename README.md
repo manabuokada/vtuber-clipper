@@ -174,12 +174,33 @@ uv pip install -r requirements.txt
 
 ---
 
+## テスト・CI・自動コードレビュー
+
+開発・テスト用依存（`pytest`）を導入したうえで、ローカルからテストスイートを実行できます。
+
+```bash
+# 開発用依存パッケージのインストール
+./.venv/bin/python -m pip install -r requirements-dev.txt
+
+# 高速テスト実行（E2E 動画生成テストを除く）
+./.venv/bin/pytest -q -m "not e2e"
+
+# 全テスト実行（ffmpeg ダミー映像による E2E スモーク含む）
+./.venv/bin/pytest -v
+```
+
+- **GitHub Actions CI**（[.github/workflows/ci.yml](.github/workflows/ci.yml)）: PR 作成・更新時および `main` への push 時に全テストを自動実行します。
+- **Dependabot**（[.github/dependabot.yml](.github/dependabot.yml)）: `requirements*.txt` および GitHub Actions の更新 PR を週次で自動作成します。
+- **CodeRabbit**（[.coderabbit.yaml](.coderabbit.yaml)）: PR 作成時に日本語での自動コードレビューおよび秘匿・安全観点チェックを実行します。
+
 ## Git 管理ルール（コミット対象外）
 
 秘密情報・環境固有設定・第三者配信者の運用データ・大容量生成物は `.gitignore` で除外しています：
 - ローカル運用設定・認証情報：`config/`（`channels.yaml`, `candidates.yaml`, `client_secret*.json`, `token.json`, `upload_config.json`）
 - ローカル生成物・素材・エビデンス：`work/`（`assets/`, `clips/`, `evidence/`）
-- 仮想環境・キャッシュ：`.venv/`, `__pycache__/`, `*.pyc`
+- 仮想環境・キャッシュ：`.venv/`, `.pytest_cache/`, `__pycache__/`, `*.pyc`
 
 ## 関連ドキュメント
 - [docs/STATUS.md](docs/STATUS.md) — パイプライン開発進捗と今後のマイルストーン
+- [docs/incident_runbook.md](docs/incident_runbook.md) — 外部通報窓口・障害復旧ランブック
+- [docs/dependency_maintenance.md](docs/dependency_maintenance.md) — 依存パッケージおよび `yt-dlp` のメンテナンス運用ガイド
