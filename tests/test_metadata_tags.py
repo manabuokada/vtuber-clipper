@@ -31,9 +31,14 @@ SAMPLE_CHANNEL = {
 class MetadataTagsTest(unittest.TestCase):
     """タグ優先順位マージ・正規化・500文字トリム・必須項目検証を検証する。"""
 
+    def _settings_with_contact(self) -> dict:
+        settings = st.load_settings(Path("/nonexistent/settings.yaml"))
+        settings["contact"]["url"] = "https://docs.google.com/forms/d/e/EXAMPLE_FORM/viewform"
+        return settings
+
     def test_merge_order_normalization_and_hashtag_completion(self) -> None:
         """優先順位（clip_tag > 個別 > 固有 > 共通）で重複排除・正規化され、概要欄へ不足ハッシュタグが補完されること。"""
-        settings = st.load_settings(Path("/nonexistent/settings.yaml"))
+        settings = self._settings_with_contact()
         meta = {
             "title": "テスト切り抜き #Shorts",
             "description": (
@@ -71,7 +76,7 @@ class MetadataTagsTest(unittest.TestCase):
 
     def test_trims_lowest_priority_tags_when_exceeding_500_chars(self) -> None:
         """タグ総文字数が 500 文字を超える場合、最優先の clip_tag を残し低優先タグから自動トリムされること。"""
-        settings = st.load_settings(Path("/nonexistent/settings.yaml"))
+        settings = self._settings_with_contact()
         # 500 文字を確実に超える大量の個別タグを用意
         long_tags = [f"トピックタグ_{i:02d}_" + ("あ" * 25) for i in range(20)]
         meta = {
@@ -91,7 +96,7 @@ class MetadataTagsTest(unittest.TestCase):
 
     def test_missing_required_title_or_source_url_produces_errors(self) -> None:
         """タイトル空や元配信URL欠落など必須項目が解決できない場合にエラーを返すこと。"""
-        settings = st.load_settings(Path("/nonexistent/settings.yaml"))
+        settings = self._settings_with_contact()
         meta = {
             "title": "   ",
             "description": "元配信URLを書き忘れた概要欄",

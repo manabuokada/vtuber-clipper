@@ -43,6 +43,7 @@ from scripts.common.settings import (  # noqa: E402
     DEFAULT_SETTINGS_PATH,
     load_settings,
     resolve_metadata_config,
+    resolve_notification_urls,
 )
 from scripts.publish.metadata_utils import (  # noqa: E402
     find_channel_for_metadata,
@@ -50,6 +51,7 @@ from scripts.publish.metadata_utils import (  # noqa: E402
     load_channels,
     prepare_and_validate_metadata,
 )
+from scripts.publish.notify_alert import send_alert  # noqa: E402
 
 CONFIG_DIR = BASE_DIR / "config"
 CONFIG_PATH = CONFIG_DIR / "upload_config.json"
@@ -181,21 +183,30 @@ def upload_video(youtube, video_path: Path, meta: dict, thumbnail_path: Path | N
     return video_id
 
 
-def resolve_notify_url(cli_url: str | None) -> str | None:
-    if cli_url:
-        return cli_url.strip()
-    env_url = os.environ.get("NOTIFY_WEBHOOK_URL", "").strip()
-    if env_url:
-        return env_url
-    if CONFIG_PATH.exists():
-        try:
-            cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-            url = str(cfg.get("notify_webhook_url") or "").strip()
-            if url:
-                return url
-        except Exception:
-            pass
-    return None
+def resolve_notify_url(
+    cli_url: str | None,
+    settings: dict | None = None,
+) -> str | None:
+    resolved = resolve_notification_urls(
+        settings or {},
+        legacy_upload_config_path=CONFIG_PATH,
+        cli_notify_url=cli_url,
+    )
+    return resolved["notify_webhook_url"]
+
+
+def resolve_alert_url(
+    cli_alert_url: str | None = None,
+    cli_notify_url: str | None = None,
+    settings: dict | None = None,
+) -> str | None:
+    resolved = resolve_notification_urls(
+        settings or {},
+        legacy_upload_config_path=CONFIG_PATH,
+        cli_notify_url=cli_notify_url,
+        cli_alert_url=cli_alert_url,
+    )
+    return resolved["alert_webhook_url"]
 
 
 def send_webhook_notification(
@@ -302,7 +313,8 @@ def main():
     parser.add_argument("--cleanup", action="store_true", help="アップロード成功後にローカル動画ファイル（--video）を削除")
     parser.add_argument("--auth-and-lock", action="store_true", help="初回認証して投稿先チャンネルIDをロックするだけ")
     parser.add_argument("--notify-url", default=None, help="完了通知先 Webhook URL（Discord / Slack / ntfy.sh 自動判別）")
-    parser.add_argument("--no-notify", action="store_true", help="完了通知をスキップ")
+    parser.add_argument("--alert-url", default=None, help="異常アラート先 Webhook URL（未設定時は settings.yaml / notify_url へフォールバック）")
+    parser.add_argument("--no-notify", action="store_true", help="完了通知・異常アラート送信をスキップ")
     parser.add_argument("--test-notify", action="store_true", help="アップロードせず Webhook 通知テストのみ実行")
     parser.add_argument(
         "--settings",
@@ -319,12 +331,14 @@ def main():
     parser.add_argument("--channel", default=None, help="元配信チャンネルの明示指定（channel_id / handle / name）")
     args = parser.parse_args()
 
+    settings = load_settings(args.settings)
+
     if args.test_notify:
-        url = resolve_notify_url(args.notify_url)
+        url = resolve_notify_url(args.notify_url, settings=settings)
         if not url:
             print(
                 "[エラー] 通知先 Webhook URL が未設定です。\n"
-                "--notify-url / 環境変数 NOTIFY_WEBHOOK_URL / upload_config.json の notify_webhook_url のいずれかを設定してください。",
+                "--notify-url / 環境変数 NOTIFY_WEBHOOK_URL / settings.yaml / upload_config.json のいずれかを設定してください。",
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -354,7 +368,6 @@ def main():
     if args.privacy:
         raw_meta["privacyStatus"] = args.privacy
 
-    settings = load_settings(args.settings)
     mcfg = resolve_metadata_config(settings)
     channels = load_channels(args.channels)
     matched_channel = find_channel_for_metadata(raw_meta, channels, channel_hint=args.channel)
@@ -365,13 +378,16 @@ def main():
     )
     meta = meta_result.meta
     report = format_metadata_report(meta_result, max_tags_chars=mcfg["max_tags_total_chars"])
+    notify_url = resolve_notify_url(args.notify_url, settings=settings)
+    alert_url = resolve_alert_url(args.alert_url, args.notify_url, settings=settings)
 
     if args.dry_run:
         print("=== DRY RUN ===")
         print(f"Video     : {args.video} ({args.video.stat().st_size / (1024*1024):.2f} MB)")
         print(f"Thumbnail : {args.thumbnail if args.thumbnail.exists() else '(なし)'}")
         print(f"Secret    : {'OK' if args.client_secret.exists() else '未配置 (' + str(args.client_secret) + ')'}")
-        print(f"Notify    : {'OFF (--no-notify)' if args.no_notify else ('設定あり' if resolve_notify_url(args.notify_url) else '未設定')}")
+        print(f"Notify    : {'OFF (--no-notify)' if args.no_notify else ('設定あり' if notify_url else '未設定')}")
+        print(f"Alert     : {'OFF (--no-notify)' if args.no_notify else ('設定あり' if alert_url else '未設定')}")
         print(f"Cleanup   : {'ON (--cleanup)' if args.cleanup else 'OFF'}")
         print(report)
         print(json.dumps(meta, ensure_ascii=False, indent=2))
@@ -384,25 +400,46 @@ def main():
         print("[エラー] メタデータ検証に失敗したためアップロードを中止しました。", file=sys.stderr)
         sys.exit(1)
 
-    youtube = get_authenticated_service(args.client_secret, args.token)
+    try:
+        youtube = get_authenticated_service(args.client_secret, args.token)
+    except Exception as e:
+        print(f"[OAuth 認証エラー] {e}", file=sys.stderr)
+        if not args.no_notify and alert_url:
+            send_alert(
+                alert_url,
+                title="YouTube OAuth 認証エラー",
+                message=f"YouTube API の認証またはトークン更新に失敗しました: {e}",
+                severity="error",
+                action_hint="upload_youtube.py --auth-and-lock を実行して再認証してください（docs/incident_runbook.md 参照）。",
+                source="upload_youtube.py",
+            )
+        sys.exit(1)
+
     os.chmod(args.token, 0o600)
     _, ch_title = check_channel_lock(youtube, lock_channel=False)
     try:
         video_id = upload_video(youtube, args.video, meta, args.thumbnail if args.thumbnail.exists() else None)
     except HttpError as e:
         print(f"[YouTube API エラー] {e}", file=sys.stderr)
+        if not args.no_notify and alert_url:
+            send_alert(
+                alert_url,
+                title="YouTube アップロード API エラー",
+                message=f"動画アップロードに失敗しました ({meta.get('title', '')}): {e}",
+                severity="error",
+                action_hint="クォータ超過・認証権限・メタデータ上限を確認してください（docs/incident_runbook.md 参照）。",
+                source="upload_youtube.py",
+            )
         sys.exit(1)
 
-    if not args.no_notify:
-        notify_url = resolve_notify_url(args.notify_url)
-        if notify_url:
-            send_webhook_notification(
-                notify_url,
-                channel_title=ch_title,
-                video_title=meta["title"],
-                video_id=video_id,
-                privacy=meta.get("privacyStatus", "private"),
-            )
+    if not args.no_notify and notify_url:
+        send_webhook_notification(
+            notify_url,
+            channel_title=ch_title,
+            video_title=meta["title"],
+            video_id=video_id,
+            privacy=meta.get("privacyStatus", "private"),
+        )
 
     if args.cleanup:
         cleanup_uploaded_video(args.video)

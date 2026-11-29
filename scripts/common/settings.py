@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import json
+import os
 from pathlib import Path
 from typing import Any
 import yaml
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_SETTINGS_PATH = BASE_DIR / "config" / "settings.yaml"
+LEGACY_UPLOAD_CONFIG_PATH = BASE_DIR / "config" / "upload_config.json"
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "version": 1,
@@ -34,6 +37,15 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "base_hashtags": ["#新人VTuber", "#VTuber切り抜き", "#Shorts"],
         "max_tags_total_chars": 500,
         "max_description_hashtags": 8,
+    },
+    "contact": {
+        "url": "",
+        "notice_template": "※元配信者様・権利者様からの削除・修正のご依頼はこちら\n{contact_url}",
+        "require_on_upload": True,
+    },
+    "notifications": {
+        "notify_webhook_url": "",
+        "alert_webhook_url": "",
     },
 }
 
@@ -189,4 +201,71 @@ def resolve_metadata_config(settings: dict[str, Any]) -> dict[str, Any]:
         "max_description_hashtags": int(
             _pick(None, cfg.get("max_description_hashtags"), defaults["max_description_hashtags"])
         ),
+    }
+
+
+def resolve_contact_config(settings: dict[str, Any]) -> dict[str, Any]:
+    """外部向け通報先（contact セクション）を解決して返す。"""
+    cfg = settings.get("contact") or {}
+    defaults = DEFAULT_SETTINGS["contact"]
+    env_url = os.environ.get("CONTACT_FORM_URL", "").strip()
+    url = str(cfg.get("url") or "").strip() or env_url
+    notice_template = str(cfg.get("notice_template") or defaults["notice_template"]).strip()
+    require_on_upload = bool(
+        _pick(None, cfg.get("require_on_upload"), defaults["require_on_upload"])
+    )
+    return {
+        "url": url,
+        "notice_template": notice_template,
+        "require_on_upload": require_on_upload,
+    }
+
+
+def _read_legacy_upload_config(path: Path | None = None) -> dict[str, Any]:
+    target = path or LEGACY_UPLOAD_CONFIG_PATH
+    if not target.exists():
+        return {}
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def resolve_notification_urls(
+    settings: dict[str, Any],
+    *,
+    legacy_upload_config_path: Path | None = None,
+    cli_notify_url: str | None = None,
+    cli_alert_url: str | None = None,
+) -> dict[str, str | None]:
+    """通常通知先と異常アラート先の Webhook URL を解決する。
+
+    優先順位:
+      - notify_webhook_url: CLI > 環境変数 NOTIFY_WEBHOOK_URL > settings.yaml > legacy upload_config.json
+      - alert_webhook_url : CLI > 環境変数 ALERT_WEBHOOK_URL > settings.yaml > legacy upload_config.json > notify_webhook_url
+    """
+    ncfg = settings.get("notifications") or {}
+    legacy = _read_legacy_upload_config(legacy_upload_config_path)
+
+    notify_candidates = [
+        cli_notify_url,
+        os.environ.get("NOTIFY_WEBHOOK_URL"),
+        ncfg.get("notify_webhook_url"),
+        legacy.get("notify_webhook_url"),
+    ]
+    notify_url = next((str(v).strip() for v in notify_candidates if v and str(v).strip()), None)
+
+    alert_candidates = [
+        cli_alert_url,
+        os.environ.get("ALERT_WEBHOOK_URL"),
+        ncfg.get("alert_webhook_url"),
+        legacy.get("alert_webhook_url"),
+        notify_url,
+    ]
+    alert_url = next((str(v).strip() for v in alert_candidates if v and str(v).strip()), None)
+
+    return {
+        "notify_webhook_url": notify_url,
+        "alert_webhook_url": alert_url,
     }

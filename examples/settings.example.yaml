@@ -51,3 +51,24 @@ metadata:
   max_tags_total_chars: 500
   # 概要欄ハッシュタグの推奨上限数
   max_description_hashtags: 8
+
+# 外部向け通報・削除依頼窓口設定（scripts/publish/metadata_utils.py, upload_youtube.py）
+contact:
+  # 専用 Google フォーム等の受付 URL（実 URL はローカルの config/settings.yaml のみに記入）
+  # ※require_on_upload が true の場合、未設定のままではアップロードをエラー停止します
+  url: "https://docs.google.com/forms/d/e/EXAMPLE_FORM_ID/viewform"
+  # 動画概要欄へ自動追記する定型文（{contact_url} が url で置換されます）
+  notice_template: |
+    ※元配信者様・権利者様からの削除・修正のご依頼はこちら
+    {contact_url}
+  # アップロード時に contact.url の設定を必須にするか（推奨: true）
+  require_on_upload: true
+
+# 内部向け通知・異常アラート設定（scripts/publish/upload_youtube.py, notify_alert.py）
+notifications:
+  # アップロード完了等の通常通知先 Webhook URL（Discord / Slack / ntfy.sh 等）
+  # 未設定時は後方互換として config/upload_config.json の notify_webhook_url を参照
+  notify_webhook_url: ""
+  # OAuth 失効・API エラー・定例実行異常用のアラート先 Webhook URL
+  # 未設定時は notify_webhook_url へ自動フォールバック
+  alert_webhook_url: ""
