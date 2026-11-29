@@ -1,0 +1,5 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "e2e: ffmpeg を用いた著作権フリーダミー映像による E2E スモークテスト",
+]
