@@ -48,12 +48,45 @@ def find_item(items: list[dict], query: str) -> tuple[int, dict | None]:
     return -1, None
 
 
+def normalize_tag_list(values: list[str] | None) -> list[str]:
+    """カンマ区切りまたは複数指定されたタグ一覧から # を除去し重複排除する。"""
+    seen: set[str] = set()
+    result: list[str] = []
+    for raw in values or []:
+        for part in str(raw).split(","):
+            s = part.strip()
+            while s.startswith(("#", "＃")):
+                s = s[1:].strip()
+            if s and s.lower() not in seen:
+                seen.add(s.lower())
+                result.append(s)
+    return result
+
+
+def build_initial_default_tags(name: str, clip_tag: str | None = None) -> list[str]:
+    """承認時に配信者名と clip_tag からチャンネル固有タグ（default_tags）の初期値を生成する。"""
+    candidates: list[str] = []
+    if clip_tag:
+        candidates.append(clip_tag)
+    if name:
+        candidates.append(name.strip())
+    return normalize_tag_list(candidates)
+
+
 def cmd_list():
     ch = load_yaml(CHANNELS_PATH, "channels")["channels"]
     cand = load_yaml(CANDIDATES_PATH, "candidates")["candidates"]
     print(f"=== 承認済みチャンネル ({len(ch)}件) ===")
     for c in ch:
-        print(f"  [{c.get('status')}] {c.get('name')} ({c.get('handle')}) | {c.get('id')}")
+        extra_parts: list[str] = []
+        if c.get("clip_tag"):
+            extra_parts.append(f"clip={c['clip_tag']}")
+        if c.get("default_tags"):
+            extra_parts.append(f"tags={','.join(c['default_tags'])}")
+        if c.get("category_tags"):
+            extra_parts.append(f"cat={','.join(c['category_tags'])}")
+        suffix = f" | {' / '.join(extra_parts)}" if extra_parts else ""
+        print(f"  [{c.get('status')}] {c.get('name')} ({c.get('handle')}) | {c.get('id')}{suffix}")
     pending = [c for c in cand if c.get("status") == "pending_review"]
     rejected = [c for c in cand if c.get("status") == "rejected"]
     print(f"\n=== 確認待ち候補 ({len(pending)}件) ===")
@@ -93,6 +126,8 @@ def cmd_approve(target: str):
         "guideline_excerpt": item.get("guideline_excerpt", []),
         "evidence": item.get("evidence"),
         "clip_tag": item.get("clip_tag"),
+        "default_tags": build_initial_default_tags(item["name"], item.get("clip_tag")),
+        "category_tags": [],
         "rules": {
             "required_credit": "元配信URL・チャンネルURLを概要欄に明記",
             "exclude": ["メンバーシップ限定", "歌枠・楽曲権利あり", "切り抜き禁止指定枠"],
@@ -124,6 +159,24 @@ def cmd_reject(target: str, reason: str):
     print(f"却下しました: {item['name']} ({item.get('handle')})")
 
 
+def cmd_set_tags(target: str, default_tags: list[str] | None, category_tags: list[str] | None):
+    """承認済みチャンネルの default_tags / category_tags を設定・更新する。"""
+    ch_data = load_yaml(CHANNELS_PATH, "channels")
+    _, item = find_item(ch_data["channels"], target)
+    if item is None:
+        print(f"[エラー] 承認済みチャンネルが見つかりません: {target}", file=sys.stderr)
+        sys.exit(1)
+    if default_tags is not None:
+        item["default_tags"] = normalize_tag_list(default_tags)
+    if category_tags is not None:
+        item["category_tags"] = normalize_tag_list(category_tags)
+    save_yaml(CHANNELS_PATH, ch_data)
+    print(
+        f"タグを更新しました: {item['name']} ({item.get('handle')}) | "
+        f"default_tags={item.get('default_tags', [])} | category_tags={item.get('category_tags', [])}"
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description="切り抜き対象チャンネル管理")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -133,6 +186,10 @@ def main():
     p_rej = sub.add_parser("reject")
     p_rej.add_argument("target", help="channel_id / handle / name")
     p_rej.add_argument("--reason", default="")
+    p_tags = sub.add_parser("set-tags", help="承認済みチャンネルの固有タグ・管理用分類タグを更新")
+    p_tags.add_argument("target", help="channel_id / handle / name")
+    p_tags.add_argument("--default-tags", nargs="*", default=None, help="YouTube投稿用のチャンネル固有タグ（スペースまたはカンマ区切り）")
+    p_tags.add_argument("--category-tags", nargs="*", default=None, help="管理用の分類タグ（雑談・ゲーム等）")
     args = parser.parse_args()
 
     if args.cmd == "list":
@@ -141,6 +198,8 @@ def main():
         cmd_approve(args.target)
     elif args.cmd == "reject":
         cmd_reject(args.target, args.reason)
+    elif args.cmd == "set-tags":
+        cmd_set_tags(args.target, args.default_tags, args.category_tags)
 
 
 if __name__ == "__main__":

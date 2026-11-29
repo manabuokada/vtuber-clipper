@@ -36,8 +36,24 @@ SCOPES = [
     "https://www.googleapis.com/auth/youtube.readonly",
 ]
 BASE_DIR = Path(__file__).resolve().parents[2]
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from scripts.common.settings import (  # noqa: E402
+    DEFAULT_SETTINGS_PATH,
+    load_settings,
+    resolve_metadata_config,
+)
+from scripts.publish.metadata_utils import (  # noqa: E402
+    find_channel_for_metadata,
+    format_metadata_report,
+    load_channels,
+    prepare_and_validate_metadata,
+)
+
 CONFIG_DIR = BASE_DIR / "config"
 CONFIG_PATH = CONFIG_DIR / "upload_config.json"
+CHANNELS_PATH = CONFIG_DIR / "channels.yaml"
 
 
 def check_channel_lock(youtube, lock_channel: bool = False) -> tuple[str, str]:
@@ -288,6 +304,19 @@ def main():
     parser.add_argument("--notify-url", default=None, help="完了通知先 Webhook URL（Discord / Slack / ntfy.sh 自動判別）")
     parser.add_argument("--no-notify", action="store_true", help="完了通知をスキップ")
     parser.add_argument("--test-notify", action="store_true", help="アップロードせず Webhook 通知テストのみ実行")
+    parser.add_argument(
+        "--settings",
+        type=Path,
+        default=DEFAULT_SETTINGS_PATH,
+        help="全体設定ファイル（デフォルト: config/settings.yaml）",
+    )
+    parser.add_argument(
+        "--channels",
+        type=Path,
+        default=CHANNELS_PATH,
+        help="承認済みチャンネル定義ファイル（デフォルト: config/channels.yaml）",
+    )
+    parser.add_argument("--channel", default=None, help="元配信チャンネルの明示指定（channel_id / handle / name）")
     args = parser.parse_args()
 
     if args.test_notify:
@@ -321,9 +350,21 @@ def main():
         print(f"[エラー] メタデータファイルが見つかりません: {args.meta}", file=sys.stderr)
         sys.exit(1)
 
-    meta = json.loads(args.meta.read_text(encoding="utf-8"))
+    raw_meta = json.loads(args.meta.read_text(encoding="utf-8"))
     if args.privacy:
-        meta["privacyStatus"] = args.privacy
+        raw_meta["privacyStatus"] = args.privacy
+
+    settings = load_settings(args.settings)
+    mcfg = resolve_metadata_config(settings)
+    channels = load_channels(args.channels)
+    matched_channel = find_channel_for_metadata(raw_meta, channels, channel_hint=args.channel)
+    meta_result = prepare_and_validate_metadata(
+        raw_meta,
+        settings=settings,
+        channel=matched_channel,
+    )
+    meta = meta_result.meta
+    report = format_metadata_report(meta_result, max_tags_chars=mcfg["max_tags_total_chars"])
 
     if args.dry_run:
         print("=== DRY RUN ===")
@@ -332,8 +373,16 @@ def main():
         print(f"Secret    : {'OK' if args.client_secret.exists() else '未配置 (' + str(args.client_secret) + ')'}")
         print(f"Notify    : {'OFF (--no-notify)' if args.no_notify else ('設定あり' if resolve_notify_url(args.notify_url) else '未設定')}")
         print(f"Cleanup   : {'ON (--cleanup)' if args.cleanup else 'OFF'}")
+        print(report)
         print(json.dumps(meta, ensure_ascii=False, indent=2))
+        if meta_result.errors:
+            sys.exit(1)
         return
+
+    print(report)
+    if meta_result.errors:
+        print("[エラー] メタデータ検証に失敗したためアップロードを中止しました。", file=sys.stderr)
+        sys.exit(1)
 
     youtube = get_authenticated_service(args.client_secret, args.token)
     os.chmod(args.token, 0o600)
