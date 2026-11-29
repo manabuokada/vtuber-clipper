@@ -114,6 +114,43 @@ class ReportingContactAndAlertsTest(unittest.TestCase):
         self.assertIsInstance(payload_n, bytes)
         self.assertEqual(headers_n["Priority"], "high")
 
+    def test_sanitize_error_message_masks_webhook_tokens(self) -> None:
+        """通信エラー時のログ文字列から Discord / Slack の Webhook トークンが確実にマスクされること。"""
+        secret_discord = "https://discord.com/api/webhooks/1234567890/SECRET_TOKEN_XYZ"
+        err = f"Max retries exceeded with url: /api/webhooks/1234567890/SECRET_TOKEN_XYZ ({secret_discord})"
+        sanitized = na.sanitize_error_message(err, [secret_discord])
+        self.assertNotIn("SECRET_TOKEN_XYZ", sanitized)
+        self.assertIn("***", sanitized)
+
+        secret_slack = "https://hooks.slack.com/services/T000/B000/SECRET_SLACK_TOKEN"
+        sanitized_slack = na.sanitize_error_message(f"failed: {secret_slack}", [secret_slack])
+        self.assertNotIn("SECRET_SLACK_TOKEN", sanitized_slack)
+
+    def test_silent_health_checks_and_heartbeat_report(self) -> None:
+        """サイレント疎通チェック（--check）と週次ハートビートレポート生成が OK/NG を正しく判定すること。"""
+        class FakeResp:
+            def __init__(self, status_code: int):
+                self.status_code = status_code
+
+        # Discord Webhook GET=200、フォーム URL GET=200 -> 全 OK（info）
+        with patch.object(na.requests, "get", side_effect=[FakeResp(200), FakeResp(200)]):
+            w_ok = na.check_webhook_health("https://discord.com/api/webhooks/111/secret")
+            c_ok = na.check_contact_url_health("https://docs.google.com/forms/d/e/EXAMPLE/viewform")
+        self.assertTrue(w_ok.ok)
+        self.assertTrue(c_ok.ok)
+        sev_ok, title_ok, msg_ok = na.build_heartbeat_report([w_ok, c_ok], ytdlp_version="2026.10.26")
+        self.assertEqual(sev_ok, "info")
+        self.assertIn("正常", title_ok)
+        self.assertIn("2026.10.26", msg_ok)
+
+        # Discord Webhook GET=404 -> NG（warning）
+        with patch.object(na.requests, "get", return_value=FakeResp(404)):
+            w_ng = na.check_webhook_health("https://discord.com/api/webhooks/111/deleted")
+        self.assertFalse(w_ng.ok)
+        sev_ng, title_ng, _ = na.build_heartbeat_report([w_ng, c_ok])
+        self.assertEqual(sev_ng, "warning")
+        self.assertIn("要確認", title_ng)
+
 
 if __name__ == "__main__":
     unittest.main()

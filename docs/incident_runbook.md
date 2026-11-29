@@ -101,6 +101,21 @@ notifications:
   --action "復旧手順を記載"
 ```
 
+### 平時の疎通監視（サイレント疎通チェック＆週次ハートビート）
+障害発生時に初めて「Webhook や Google フォームが死んでいた」と気付くサイレント障害を防ぐため、以下の 2 段階チェックを定期運用に組み込みます。
+
+1. **毎回サイレント疎通チェック（メッセージ非送信・ノイズゼロ）**:
+   ```bash
+   ./.venv/bin/python scripts/publish/notify_alert.py --check
+   ```
+   - Discord Webhook へ `GET` リクエストを送り（チャンネル投稿なし）、HTTP 200 で有効か検証します。
+   - あわせて `contact.url`（専用 Google フォーム URL）が HTTP 200 で公開中か検証します。
+2. **週 1 回の生存確認レポート（ハートビート送信）**:
+   ```bash
+   ./.venv/bin/python scripts/publish/notify_alert.py --heartbeat
+   ```
+   - 毎週日曜など週 1 回だけ `--check` 結果と `yt-dlp` バージョンを 1 通の `INFO`（異常時は `WARNING`）通知として送信し、「通知自体が届いていること」を確認します。
+
 ### 主な異常と復旧手順
 | 異常種別 | 典型的なエラー | 復旧手順 |
 |---|---|---|

@@ -51,7 +51,7 @@ from scripts.publish.metadata_utils import (  # noqa: E402
     load_channels,
     prepare_and_validate_metadata,
 )
-from scripts.publish.notify_alert import send_alert  # noqa: E402
+from scripts.publish.notify_alert import sanitize_error_message, send_alert  # noqa: E402
 
 CONFIG_DIR = BASE_DIR / "config"
 CONFIG_PATH = CONFIG_DIR / "upload_config.json"
@@ -274,10 +274,12 @@ def send_webhook_notification(
         if 200 <= resp.status_code < 300:
             print(f"通知送信完了 ({host})")
             return True
-        print(f"[注意] 通知送信が失敗しました (HTTP {resp.status_code}): {resp.text[:200]}", file=sys.stderr)
+        safe_body = sanitize_error_message(resp.text[:200], [webhook_url])
+        print(f"[注意] 通知送信が失敗しました (HTTP {resp.status_code}): {safe_body}", file=sys.stderr)
         return False
     except Exception as e:
-        print(f"[注意] 通知送信中にエラーが発生しました: {e}", file=sys.stderr)
+        safe_err = sanitize_error_message(e, [webhook_url])
+        print(f"[注意] 通知送信中にエラーが発生しました: {safe_err}", file=sys.stderr)
         return False
 
 
