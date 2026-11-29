@@ -1,5 +1,5 @@
 PyYAML>=6.0.4
-pillow>=10.0
+pillow>=13.0.0
 requests>=2.34.2
 yt-dlp>=2026.1.0
 google-api-python-client>=2.202.0
