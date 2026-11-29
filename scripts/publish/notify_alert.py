@@ -94,7 +94,7 @@ def detect_webhook_provider(webhook_url: str) -> str:
         return "discord"
     if host == "hooks.slack.com":
         return "slack"
-    if host == "ntfy.sh" or host.endswith(".ntfy.sh") or host.startswith("ntfy."):
+    if host == "ntfy.sh" or host.endswith(".ntfy.sh"):
         return "ntfy"
     return "generic"
 
