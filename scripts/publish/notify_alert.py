@@ -87,6 +87,18 @@ def sanitize_error_message(err: BaseException | str, secret_urls: list[str] | No
     return text
 
 
+def detect_webhook_provider(webhook_url: str) -> str:
+    """Webhook URL のホスト名からプロバイダ（discord / slack / ntfy / generic）を厳密判定する。"""
+    host = (urlparse(str(webhook_url or "")).hostname or "").strip().lower().rstrip(".")
+    if host in {"discord.com", "discordapp.com"} or host.endswith((".discord.com", ".discordapp.com")):
+        return "discord"
+    if host == "hooks.slack.com":
+        return "slack"
+    if host == "ntfy.sh" or host.endswith(".ntfy.sh") or host.startswith("ntfy."):
+        return "ntfy"
+    return "generic"
+
+
 def build_alert_payload(
     webhook_url: str,
     *,
@@ -99,9 +111,9 @@ def build_alert_payload(
     """Webhook 種別（Discord / Slack / ntfy / 汎用）に応じた送信ペイロードを構築する。"""
     sev = severity if severity in SEVERITY_COLORS else "error"
     label = SEVERITY_LABELS[sev]
-    host = (urlparse(webhook_url).hostname or "").lower()
+    provider = detect_webhook_provider(webhook_url)
 
-    if "discord.com" in host or "discordapp.com" in host:
+    if provider == "discord":
         fields = [{"name": "発生元", "value": source, "inline": True}]
         if action_hint:
             fields.append({"name": "推奨アクション", "value": action_hint[:1000], "inline": False})
@@ -117,13 +129,13 @@ def build_alert_payload(
         }
         return "json", payload, {}
 
-    if "hooks.slack.com" in host:
+    if provider == "slack":
         lines = [f"*[{label}] {title}*", f"• 発生元: `{source}`", message]
         if action_hint:
             lines.append(f"• 推奨アクション: {action_hint}")
         return "json", {"text": "\n".join(lines)}, {}
 
-    if "ntfy.sh" in host or host.startswith("ntfy."):
+    if provider == "ntfy":
         body_lines = [message]
         if action_hint:
             body_lines.append(f"対処: {action_hint}")
@@ -188,7 +200,7 @@ def check_webhook_health(webhook_url: str | None, *, timeout: int = 10) -> Healt
         return HealthCheckItem(name="異常アラート Webhook", ok=False, detail="未設定")
 
     host = (urlparse(webhook_url).hostname or "").lower()
-    if "discord.com" in host or "discordapp.com" in host:
+    if detect_webhook_provider(webhook_url) == "discord":
         try:
             resp = requests.get(webhook_url, timeout=timeout)
             if resp.status_code == 200:

@@ -51,7 +51,7 @@ from scripts.publish.metadata_utils import (  # noqa: E402
     load_channels,
     prepare_and_validate_metadata,
 )
-from scripts.publish.notify_alert import sanitize_error_message, send_alert  # noqa: E402
+from scripts.publish.notify_alert import detect_webhook_provider, sanitize_error_message, send_alert  # noqa: E402
 
 CONFIG_DIR = BASE_DIR / "config"
 CONFIG_PATH = CONFIG_DIR / "upload_config.json"
@@ -219,9 +219,10 @@ def send_webhook_notification(
     studio_url = f"https://studio.youtube.com/video/{video_id}/edit"
     watch_url = f"https://www.youtube.com/watch?v={video_id}"
     host = (urlparse(webhook_url).hostname or "").lower()
+    provider = detect_webhook_provider(webhook_url)
 
     try:
-        if "discord.com" in host or "discordapp.com" in host:
+        if provider == "discord":
             payload = {
                 "embeds": [
                     {
@@ -238,7 +239,7 @@ def send_webhook_notification(
                 ]
             }
             resp = requests.post(webhook_url, json=payload, timeout=15)
-        elif "hooks.slack.com" in host:
+        elif provider == "slack":
             text = (
                 f"*YouTube アップロード完了* ({channel_title})\n"
                 f"• タイトル: {video_title}\n"
@@ -247,7 +248,7 @@ def send_webhook_notification(
                 f"• 視聴URL: {watch_url}"
             )
             resp = requests.post(webhook_url, json={"text": text}, timeout=15)
-        elif "ntfy.sh" in host or host.startswith("ntfy."):
+        elif provider == "ntfy":
             body = f"[{channel_title}] ({privacy})\n{video_title}\n{studio_url}"
             resp = requests.post(
                 webhook_url,

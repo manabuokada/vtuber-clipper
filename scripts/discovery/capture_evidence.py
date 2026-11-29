@@ -15,11 +15,14 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 import hashlib
 from html.parser import HTMLParser
+import ipaddress
 import json
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
+from urllib.parse import urljoin, urlparse
 import urllib.request
 import yaml
 
@@ -70,14 +73,88 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def fetch_url_text(url: str) -> tuple[str | None, str | None]:
+MAX_EXTERNAL_FETCH_BYTES = 2 * 1024 * 1024  # 外部ガイドライン取得の上限（2 MB）
+MAX_REDIRECTS = 5
+
+
+def _is_disallowed_ip(ip_str: str) -> bool:
+    """SSRF 対策として、非公開・ループバック・予約済み IP アドレスに該当するか判定する。"""
+    addr = ipaddress.ip_address(ip_str)
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
+
+
+def validate_public_http_url(url: str) -> str:
+    """外部ガイドライン取得向けに、安全な公開 HTTP(S) URL かどうかを検証する（SSRF 対策）。"""
+    parsed = urlparse(str(url or "").strip())
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError(f"disallowed URL scheme: {scheme or '(empty)'}")
+
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("URL hostname is empty")
+    if host == "localhost" or host.endswith((".localhost", ".local")):
+        raise ValueError(f"disallowed local hostname: {host}")
+
+    # IP リテラル指定の場合は直接検証
     try:
+        if _is_disallowed_ip(host):
+            raise ValueError(f"disallowed non-public IP: {host}")
+        return url
+    except ValueError as e:
+        if "disallowed non-public IP" in str(e):
+            raise
+
+    # ホスト名を DNS 解決し、解決先の全 IP が公開アドレスであることを検証
+    port = parsed.port or (443 if scheme == "https" else 80)
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    if not infos:
+        raise ValueError(f"could not resolve hostname: {host}")
+    for _family, _type, _proto, _canonname, sockaddr in infos:
+        ip_str = sockaddr[0]
+        if _is_disallowed_ip(ip_str):
+            raise ValueError(f"disallowed non-public IP resolved for {host}: {ip_str}")
+    return url
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """リダイレクト回数上限および遷移先 URL の SSRF 検証を強制するハンドラ。"""
+
+    def __init__(self, max_redirects: int = MAX_REDIRECTS):
+        super().__init__()
+        self._max_redirects = max_redirects
+        self._redirect_count = 0
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self._redirect_count += 1
+        if self._redirect_count > self._max_redirects:
+            raise ValueError(f"too many redirects (>{self._max_redirects})")
+        resolved = urljoin(req.full_url, newurl)
+        validate_public_http_url(resolved)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def fetch_url_text(url: str, *, max_bytes: int = MAX_EXTERNAL_FETCH_BYTES) -> tuple[str | None, str | None]:
+    try:
+        validate_public_http_url(url)
         req = urllib.request.Request(
             url,
             headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36"},
         )
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            raw = resp.read()
+        opener = urllib.request.build_opener(_SafeRedirectHandler())
+        with opener.open(req, timeout=12) as resp:
+            raw = resp.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                return None, f"fetch_error: response exceeded max size ({max_bytes} bytes)"
             ctype = resp.headers.get("Content-Type", "")
             text = raw.decode("utf-8", errors="replace")
             if "html" in ctype.lower() or "<html" in text[:500].lower():
