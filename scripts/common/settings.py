@@ -17,6 +17,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "version": 1,
     "discovery": {
         "mode": "default",
+        "search_sort": "both",  # "relevance" | "date" | "both"
+        "check_channel_about": True,
+        "fetch_external_guideline": False,
         "max_subscribers": 50000,
         "min_subscribers": 0,
         "allow_unknown_subscribers": False,
@@ -92,6 +95,9 @@ def resolve_discovery_config(
     settings: dict[str, Any],
     *,
     mode: str | None = None,
+    search_sort: str | None = None,
+    check_channel_about: bool | None = None,
+    fetch_external_guideline: bool | None = None,
     max_inspect: int | None = None,
     workers: int | None = None,
     max_subscribers: int | None = None,
@@ -105,8 +111,22 @@ def resolve_discovery_config(
     defaults = DEFAULT_SETTINGS["discovery"]
     raw_extra = cfg.get("extra_exclude_keywords") or []
     extra_keywords = [str(k).strip() for k in raw_extra if str(k).strip()]
+    resolved_sort = str(_pick(search_sort, cfg.get("search_sort"), defaults["search_sort"])).strip().lower()
+    if resolved_sort not in {"relevance", "date", "both"}:
+        resolved_sort = defaults["search_sort"]
     return {
         "mode": _pick(mode, cfg.get("mode"), defaults["mode"]),
+        "search_sort": resolved_sort,
+        "check_channel_about": bool(
+            _pick(check_channel_about, cfg.get("check_channel_about"), defaults["check_channel_about"])
+        ),
+        "fetch_external_guideline": bool(
+            _pick(
+                fetch_external_guideline,
+                cfg.get("fetch_external_guideline"),
+                defaults["fetch_external_guideline"],
+            )
+        ),
         "max_inspect": int(_pick(max_inspect, cfg.get("max_inspect"), defaults["max_inspect"])),
         "workers": int(_pick(workers, cfg.get("workers"), defaults["workers"])),
         "max_subscribers": int(_pick(max_subscribers, cfg.get("max_subscribers"), defaults["max_subscribers"])),

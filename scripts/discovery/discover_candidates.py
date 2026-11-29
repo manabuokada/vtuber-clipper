@@ -17,6 +17,8 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from typing import Any
+from urllib.parse import quote_plus, urlparse
 import yaml
 
 BASE_DIR = Path(__file__).resolve().parents[2]
@@ -32,34 +34,43 @@ from scripts.common.settings import (  # noqa: E402
     resolve_discovery_config,
     resolve_notification_urls,
 )
+from scripts.discovery.capture_evidence import fetch_url_text  # noqa: E402
 from scripts.publish.notify_alert import send_alert  # noqa: E402
 
 CHANNELS_PATH = BASE_DIR / "config" / "channels.yaml"
 CANDIDATES_PATH = BASE_DIR / "config" / "candidates.yaml"
 
-DEFAULT_QUERIES = [
-    "ytsearch15:個人勢VTuber 初配信 切り抜き",
-    "ytsearch15:新人VTuber 個人勢 雑談 切り抜き",
-    "ytsearch15:個人勢VTuber 切り抜き歓迎",
-    "ytsearch15:新人VTuber 切り抜きOK 雑談",
-]
-
-NEWCOMER_QUERIES = [
-    "ytsearch20:初配信 新人VTuber 個人勢 2026年11月",
-    "ytsearch20:初配信 新人VTuber 個人勢 2026年10月",
-    "ytsearch20:初配信 デビュー 新人VTuber 個人勢 切り抜き",
-    "ytsearch20:新人VTuber デビュー 雑談 切り抜きタグ",
-]
-
-MICRO_DEBUT_QUERIES = [
-    "ytsearch20:初配信 新人vtuber 切り抜き大歓迎",
-    "ytsearch20:初配信 個人勢vtuber 切り抜き歓迎",
-    "ytsearch20:初配信 新人vtuber 切り抜きOK 2026",
-    "ytsearch20:新人vtuber 雑談 切り抜きも大歓迎",
-    "ytsearch20:個人勢vtuber デビュー 切り抜き大歓迎 2026",
-]
+# YouTube 検索 URL のアップロード日順ソートパラメータ（yt-dlp は ytsearchdate 非対応のため URL 経由で指定）
+YOUTUBE_DATE_SORT_SP = "CAI%3D"
 
 X_URL_PATTERN = re.compile(r"https?://(?:x\.com|twitter\.com)/([A-Za-z0-9_]{1,30})")
+URL_EXTRACT_PATTERN = re.compile(r"https?://[^\s　<>()（）「」『』【】\[\]]+", re.IGNORECASE)
+EXTERNAL_GUIDELINE_DOMAINS = (
+    "lit.link",
+    "profcard.info",
+    "potofu.me",
+    "linktr.ee",
+    "notion.site",
+    "note.com",
+    "fanbox.cc",
+    "fori.io",
+    "carrd.co",
+    "sites.google.com",
+    "profu.link",
+)
+SKIP_EXTERNAL_DOMAINS = (
+    "youtube.com",
+    "youtu.be",
+    "x.com",
+    "twitter.com",
+    "marshmallow-qa.com",
+    "instagram.com",
+    "tiktok.com",
+    "twitch.tv",
+    "discord.gg",
+    "discord.com",
+)
+GUIDELINE_CONTEXT_RE = re.compile(r"ガイドライン|規約|利用|二次創作|切り抜き|ルール|プロフィール|リンク", re.IGNORECASE)
 STRONG_WELCOME_PATTERN = re.compile(
     r"切り抜き.*(大歓迎|歓迎|OK|ＯＫ|自由|可能|許可|嬉しい|ぜひ|是非)|"
     r"(大歓迎|歓迎|OK|ＯＫ|自由).*切り抜き",
@@ -83,6 +94,86 @@ NEGATIVE_PERMISSION_PATTERN = re.compile(r"切り抜き.*(禁止|NG|ＮＧ|不�
 HASHTAG_PATTERN = re.compile(r"[#＃][^\s　/／,、]+")
 
 
+def build_keyword_specs(mode: str, *, today: date | None = None) -> list[tuple[str, int]]:
+    """探索モードと現在日付から (検索キーワード, 取得件数上限) の一覧を動的に生成する。"""
+    ref = today or date.today()
+    prev_year, prev_month = (ref.year - 1, 12) if ref.month == 1 else (ref.year, ref.month - 1)
+    cur_ym = f"{ref.year}年{ref.month}月"
+    prev_ym = f"{prev_year}年{prev_month}月"
+    year_str = str(ref.year)
+
+    if mode == "newcomer":
+        return [
+            (f"初配信 新人VTuber 個人勢 {cur_ym}", 20),
+            (f"初配信 新人VTuber 個人勢 {prev_ym}", 20),
+            ("初配信 デビュー 新人VTuber 個人勢 切り抜き", 20),
+            ("新人VTuber デビュー 雑談 切り抜きタグ", 20),
+        ]
+    if mode == "micro_debut":
+        return [
+            ("初配信 新人vtuber 切り抜き大歓迎", 20),
+            ("初配信 個人勢vtuber 切り抜き歓迎", 20),
+            (f"初配信 新人vtuber 切り抜きOK {year_str}", 20),
+            ("新人vtuber 雑談 切り抜きも大歓迎", 20),
+            (f"個人勢vtuber デビュー 切り抜き大歓迎 {year_str}", 20),
+        ]
+    return [
+        ("個人勢VTuber 初配信 切り抜き", 15),
+        ("新人VTuber 個人勢 雑談 切り抜き", 15),
+        ("個人勢VTuber 切り抜き歓迎", 15),
+        ("新人VTuber 切り抜きOK 雑談", 15),
+    ]
+
+
+def build_date_sorted_search_url(keyword: str) -> str:
+    """YouTube のアップロード日順検索 URL（sp=CAI%3D）を生成する。"""
+    return f"https://www.youtube.com/results?search_query={quote_plus(keyword)}&sp={YOUTUBE_DATE_SORT_SP}"
+
+
+def build_search_specs(
+    mode: str,
+    *,
+    search_sort: str = "both",
+    today: date | None = None,
+) -> list[dict[str, Any]]:
+    """モード・検索順（relevance / date / both）に応じた yt-dlp 検索仕様一覧を生成する。"""
+    sort_mode = search_sort if search_sort in {"relevance", "date", "both"} else "both"
+    specs: list[dict[str, Any]] = []
+    for keyword, limit in build_keyword_specs(mode, today=today):
+        if sort_mode in {"relevance", "both"}:
+            specs.append(
+                {
+                    "sort": "relevance",
+                    "keyword": keyword,
+                    "label": f"[関連度] {keyword}",
+                    "target": f"ytsearch{limit}:{keyword}",
+                    "playlist_end": None,
+                }
+            )
+        if sort_mode in {"date", "both"}:
+            specs.append(
+                {
+                    "sort": "date",
+                    "keyword": keyword,
+                    "label": f"[新着順] {keyword}",
+                    "target": build_date_sorted_search_url(keyword),
+                    "playlist_end": limit,
+                }
+            )
+    return specs
+
+
+def interleave_search_results(result_lists: list[list[dict]]) -> list[dict]:
+    """複数検索（関連度順・新着順等）の結果をラウンドロビンで交互結合し偏りを防ぐ。"""
+    merged: list[dict] = []
+    max_len = max((len(lst) for lst in result_lists), default=0)
+    for idx in range(max_len):
+        for lst in result_lists:
+            if idx < len(lst):
+                merged.append(lst[idx])
+    return merged
+
+
 def load_yaml(path: Path, key: str) -> dict:
     if not path.exists():
         return {"version": 1, key: []}
@@ -99,11 +190,21 @@ def save_yaml(path: Path, data: dict):
     )
 
 
-def flat_search(query: str, *, timeout: int = 45) -> tuple[list[dict], str | None]:
+def flat_search(
+    query: str,
+    *,
+    playlist_end: int | None = None,
+    timeout: int = 45,
+) -> tuple[list[dict], str | None]:
     """yt-dlp でフラット検索を実行し、(結果一覧, エラー理由または None) を返す。"""
+    cmd = [resolve_ytdlp_executable(), "--flat-playlist", "--dump-json", "--no-warnings"]
+    if playlist_end is not None and playlist_end > 0:
+        cmd += ["--playlist-end", str(playlist_end)]
+    cmd.append(query)
+
     try:
         p = subprocess.run(
-            [resolve_ytdlp_executable(), "--flat-playlist", "--dump-json", "--no-warnings", query],
+            cmd,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -127,6 +228,147 @@ def flat_search(query: str, *, timeout: int = 45) -> tuple[list[dict], str | Non
         except Exception:
             pass
     return items, None
+
+
+def build_channel_about_url(channel_url: str) -> str:
+    """チャンネル URL から概要欄ページ（/about）URL を安全に組み立てる。"""
+    raw = str(channel_url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    if not parsed.scheme or not parsed.netloc:
+        return ""
+    path = re.sub(
+        r"/(?:videos|streams|shorts|featured|live|playlists|community|about)/?$",
+        "",
+        parsed.path.rstrip("/"),
+        flags=re.IGNORECASE,
+    )
+    return f"{parsed.scheme}://{parsed.netloc}{path}/about"
+
+
+def fetch_channel_about_description(channel_url: str, *, timeout: int = 25) -> str:
+    """チャンネル概要欄（/about）のテキストを yt-dlp 経由で取得する（失敗時は空文字）。"""
+    about_url = build_channel_about_url(channel_url)
+    if not about_url:
+        return ""
+    try:
+        p = subprocess.run(
+            [
+                resolve_ytdlp_executable(),
+                "--playlist-items",
+                "0",
+                "--dump-single-json",
+                "--no-warnings",
+                about_url,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return ""
+    if p.returncode != 0 or not p.stdout.strip():
+        return ""
+    try:
+        meta = json.loads(p.stdout)
+        return str(meta.get("description") or "")
+    except Exception:
+        return ""
+
+
+def _host_matches_any(host: str, domains: tuple[str, ...]) -> bool:
+    clean = host.strip().lower().rstrip(".")
+    return any(clean == dom or clean.endswith(f".{dom}") for dom in domains)
+
+
+def extract_external_guideline_urls(text: str) -> list[str]:
+    """動画概要欄やチャンネル概要欄から外部ガイドライン・プロフィール候補 URL を重複排除して抽出する。"""
+    lines = str(text or "").splitlines()
+    found: list[str] = []
+    for i, line in enumerate(lines):
+        raw_urls = URL_EXTRACT_PATTERN.findall(line)
+        if not raw_urls:
+            continue
+        context = " ".join(lines[max(0, i - 1) : min(len(lines), i + 2)])
+        for raw_u in raw_urls:
+            u = raw_u.rstrip(".,;:!?、。)]}）」』】>")
+            parsed = urlparse(u)
+            if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+                continue
+            host = parsed.hostname.lower()
+            if _host_matches_any(host, SKIP_EXTERNAL_DOMAINS):
+                continue
+            is_known_domain = _host_matches_any(host, EXTERNAL_GUIDELINE_DOMAINS)
+            if is_known_domain or GUIDELINE_CONTEXT_RE.search(context) or GUIDELINE_CONTEXT_RE.search(u):
+                if u not in found:
+                    found.append(u)
+    return found
+
+
+def evaluate_candidate_guidelines(
+    *,
+    video_description: str,
+    about_description: str = "",
+    external_texts: list[tuple[str, str]] | None = None,
+    require_strong_welcome: bool = False,
+) -> dict[str, Any] | None:
+    """動画概要欄・チャンネル概要欄・外部ガイドライン本文を統合して切り抜き可否と抽出情報を判定する。
+
+    禁止語句が含まれる場合、または切り抜き関連言及が 1 件も見つからない場合は None を返す。
+    """
+    sources: list[tuple[str, str]] = [("video_description", video_description or "")]
+    if about_description:
+        sources.append(("channel_about", about_description))
+    for _ext_url, ext_text in external_texts or []:
+        if ext_text:
+            sources.append(("external_guideline", ext_text))
+
+    clip_lines: list[str] = []
+    seen_lines: set[str] = set()
+    guideline_locations: list[str] = []
+
+    for loc, text in sources:
+        matched_in_source = False
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if NEGATIVE_PERMISSION_PATTERN.search(line):
+                return None
+            if CLIP_LINE_PATTERN.search(line):
+                matched_in_source = True
+                if line not in seen_lines:
+                    seen_lines.add(line)
+                    clip_lines.append(line)
+        if matched_in_source and loc not in guideline_locations:
+            guideline_locations.append(loc)
+
+    if not clip_lines:
+        return None
+
+    joined = "\n".join(clip_lines)
+    if NEGATIVE_PERMISSION_PATTERN.search(joined):
+        return None
+
+    explicit_ok = bool(POSITIVE_PERMISSION_PATTERN.search(joined))
+    strong_welcome = bool(STRONG_WELCOME_PATTERN.search(joined))
+    if require_strong_welcome and not strong_welcome:
+        return None
+
+    combined_profile_text = "\n".join(t for t in (video_description, about_description) if t)
+    external_urls = extract_external_guideline_urls(combined_profile_text)
+    x_urls = extract_x_handles(combined_profile_text)
+
+    return {
+        "explicit_clip_ok": explicit_ok,
+        "strong_welcome": strong_welcome,
+        "clip_tag": extract_clip_tag(clip_lines),
+        "guideline_excerpt": clip_lines[:5],
+        "guideline_locations": guideline_locations,
+        "external_guideline_urls": external_urls,
+        "x_url": x_urls[0] if x_urls else None,
+    }
 
 
 def notify_search_failures(
@@ -209,6 +451,24 @@ def main():
         help="全体設定ファイル（デフォルト: config/settings.yaml）",
     )
     parser.add_argument("--mode", choices=["default", "newcomer", "micro_debut"], default=None, help="探索モード")
+    parser.add_argument(
+        "--search-sort",
+        choices=["relevance", "date", "both"],
+        default=None,
+        help="検索ソート順（relevance: 関連度順 / date: 新着順 sp=CAI%%3D / both: 併用）",
+    )
+    parser.add_argument(
+        "--check-channel-about",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="登録者数フィルタ通過候補のチャンネル概要欄（/about）も確認するか",
+    )
+    parser.add_argument(
+        "--fetch-external-guideline",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="抽出した外部ガイドラインURLの本文も軽量取得して補助判定するか",
+    )
     parser.add_argument("--max-inspect", type=int, default=None, help="詳細確認する最大動画数")
     parser.add_argument("--workers", type=int, default=None, help="並列数")
     parser.add_argument("--max-subs", type=int, default=None, help="登録者数上限（新人・個人勢向け）")
@@ -234,6 +494,9 @@ def main():
     cfg = resolve_discovery_config(
         settings,
         mode=args.mode,
+        search_sort=args.search_sort,
+        check_channel_about=args.check_channel_about,
+        fetch_external_guideline=args.fetch_external_guideline,
         max_inspect=args.max_inspect,
         workers=args.workers,
         max_subscribers=args.max_subs,
@@ -248,38 +511,38 @@ def main():
         cli_alert_url=args.alert_url,
     )["alert_webhook_url"]
     exclude_pattern = build_exclude_pattern(cfg["extra_exclude_keywords"])
-
-    if cfg["mode"] == "newcomer":
-        queries = NEWCOMER_QUERIES
-    elif cfg["mode"] == "micro_debut":
-        queries = MICRO_DEBUT_QUERIES
-    else:
-        queries = DEFAULT_QUERIES
+    search_specs = build_search_specs(cfg["mode"], search_sort=cfg["search_sort"])
 
     ch_data = load_yaml(CHANNELS_PATH, "channels")
     cand_data = load_yaml(CANDIDATES_PATH, "candidates")
     known_ids = {c["id"] for c in ch_data["channels"]} | {c["id"] for c in cand_data["candidates"]}
 
     print(
-        f"1) YouTube 検索（mode={cfg['mode']}, 登録者:{cfg['min_subscribers']}〜{cfg['max_subscribers']}, "
+        f"1) YouTube 検索（mode={cfg['mode']}, sort={cfg['search_sort']}, /about確認:{cfg['check_channel_about']}, "
+        f"登録者:{cfg['min_subscribers']}〜{cfg['max_subscribers']}, "
         f"非公開許可:{cfg['allow_unknown_subscribers']}, 歓迎必須:{cfg['require_strong_welcome']}）..."
     )
-    raw_entries = []
+    search_results_by_idx: list[list[dict]] = [[] for _ in search_specs]
     search_failures: list[tuple[str, str]] = []
-    with ThreadPoolExecutor(max_workers=len(queries)) as ex:
-        fut_to_query = {ex.submit(flat_search, q): q for q in queries}
-        for f in as_completed(fut_to_query):
-            q = fut_to_query[f]
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(search_specs)))) as ex:
+        fut_to_spec = {
+            ex.submit(flat_search, spec["target"], playlist_end=spec["playlist_end"]): (idx, spec)
+            for idx, spec in enumerate(search_specs)
+        }
+        for f in as_completed(fut_to_spec):
+            idx, spec = fut_to_spec[f]
             items, err = f.result()
             if err:
-                search_failures.append((q, err))
-                print(f"[警告] 検索失敗 ({q}): {err}", file=sys.stderr)
-            raw_entries.extend(items)
+                search_failures.append((spec["label"], err))
+                print(f"[警告] 検索失敗 ({spec['label']}): {err}", file=sys.stderr)
+            search_results_by_idx[idx] = items
+
+    raw_entries = interleave_search_results(search_results_by_idx)
 
     if search_failures:
         notify_search_failures(
             search_failures,
-            total_queries=len(queries),
+            total_queries=len(search_specs),
             alert_url=alert_url,
             no_notify=args.no_notify,
         )
@@ -336,35 +599,46 @@ def main():
             if cfg["min_date"] and (d.get("upload_date") or "") < cfg["min_date"]:
                 continue
 
-            clip_lines = [l.strip() for l in desc.splitlines() if CLIP_LINE_PATTERN.search(l)]
-            if not clip_lines:
-                continue
-            joined = "\n".join(clip_lines)
-            if NEGATIVE_PERMISSION_PATTERN.search(joined):
+            about_desc = ""
+            if cfg["check_channel_about"] and d.get("channel_url"):
+                about_desc = fetch_channel_about_description(d["channel_url"])
+
+            external_texts: list[tuple[str, str]] = []
+            if cfg["fetch_external_guideline"]:
+                ext_candidates = extract_external_guideline_urls(f"{desc}\n{about_desc}")
+                for ext_u in ext_candidates[:2]:
+                    ext_txt, _ext_hash_or_err = fetch_url_text(ext_u, timeout=8)
+                    if ext_txt:
+                        external_texts.append((ext_u, ext_txt))
+
+            eval_res = evaluate_candidate_guidelines(
+                video_description=desc,
+                about_description=about_desc,
+                external_texts=external_texts,
+                require_strong_welcome=cfg["require_strong_welcome"],
+            )
+            if not eval_res:
                 continue
 
-            explicit_ok = bool(POSITIVE_PERMISSION_PATTERN.search(joined))
-            strong_welcome = bool(STRONG_WELCOME_PATTERN.search(joined))
-            if cfg["require_strong_welcome"] and not strong_welcome:
-                continue
             has_ja_subs = "ja" in (d.get("subtitles") or {}) or "ja" in (d.get("automatic_captions") or {})
             has_live_chat = "live_chat" in (d.get("subtitles") or {})
-            x_urls = extract_x_handles(desc)
 
             cand = {
                 "id": cid,
                 "name": ch_name,
                 "handle": d.get("uploader_id"),
                 "channel_url": d.get("channel_url"),
-                "x_url": x_urls[0] if x_urls else None,
+                "x_url": eval_res["x_url"],
                 "subscribers": subs,
                 "status": "pending_review",
                 "discovered_at": date.today().isoformat(),
-                "explicit_clip_ok": explicit_ok,
-                "strong_welcome": strong_welcome,
-                "clip_tag": extract_clip_tag(clip_lines),
+                "explicit_clip_ok": eval_res["explicit_clip_ok"],
+                "strong_welcome": eval_res["strong_welcome"],
+                "clip_tag": eval_res["clip_tag"],
                 "guideline_source": d.get("webpage_url"),
-                "guideline_excerpt": clip_lines[:5],
+                "guideline_locations": eval_res["guideline_locations"],
+                "guideline_excerpt": eval_res["guideline_excerpt"],
+                "external_guideline_urls": eval_res["external_guideline_urls"],
                 "sample_video": {
                     "id": d.get("id"),
                     "title": title,
@@ -395,11 +669,14 @@ def main():
     print(f"\n完了: 新規候補 {len(new_candidates)} 件を candidates.yaml に追加しました。")
     for i, c in enumerate(new_candidates, 1):
         ok_mark = "★明示OK" if c["explicit_clip_ok"] else "言及あり"
+        locs = ",".join(c.get("guideline_locations") or [])
         print(
             f"{i}. [{ok_mark}] {c['name']} ({c['handle']}) | 登録者:{c['subscribers']} | "
-            f"日本語字幕:{c['has_ja_subs']} | チャット:{c['has_live_chat']}"
+            f"日本語字幕:{c['has_ja_subs']} | チャット:{c['has_live_chat']} | 検出元:{locs}"
         )
         print(f"   動画: {c['sample_video']['title'][:50]} ({c['sample_video']['upload_date']})")
+        if c.get("external_guideline_urls"):
+            print(f"   外部URL: {', '.join(c['external_guideline_urls'][:2])}")
         for line in c["guideline_excerpt"][:3]:
             print(f"   抜粋: {line[:95]}")
 
