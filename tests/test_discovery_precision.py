@@ -111,12 +111,13 @@ def test_evaluate_candidate_guidelines_adopts_from_channel_about_and_blocks_nega
 
 
 def test_extract_external_guideline_urls_filters_domains_and_trims_punctuation() -> None:
-    """lit.link 等のプロフィール・ガイドライン URL を抽出し、SNS/YouTube URL や末尾記号を適切に処理すること。"""
+    """lit.link 等のプロフィール・ガイドライン URL を抽出し、SNS/YouTube/不正 URL や末尾記号を適切に処理すること。"""
     text = (
         "配信URL: https://www.youtube.com/watch?v=VID000001\n"
         "X: https://x.com/sample_user\n"
         "マシュマロ: https://marshmallow-qa.com/sample_user\n"
         "プロフィールまとめ: https://lit.link/sample_user。\n"
+        "壊れたURL: https://example.org:invalidport/rules\n"
         "詳細ガイドラインはこちら（https://example.org/rules/clip）\n"
         "別リンク: https://profcard.info/u/sample123\n"
     )
@@ -128,9 +129,9 @@ def test_extract_external_guideline_urls_filters_domains_and_trims_punctuation()
     ]
 
 
-def test_resolve_discovery_config_new_precision_fields_and_fallback() -> None:
+def test_resolve_discovery_config_new_precision_fields_and_fallback(tmp_path: Path) -> None:
     """settings.yaml の新規探索精度項目（search_sort / check_channel_about / fetch_external_guideline）が優先順位通り解決されること。"""
-    base = st.load_settings(Path("/nonexistent/settings.yaml"))
+    base = st.load_settings(tmp_path / "missing_settings.yaml")
     assert base["discovery"]["search_sort"] == "both"
     assert base["discovery"]["check_channel_about"] is True
     assert base["discovery"]["fetch_external_guideline"] is False

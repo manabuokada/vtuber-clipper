@@ -235,7 +235,11 @@ def build_channel_about_url(channel_url: str) -> str:
     raw = str(channel_url or "").strip()
     if not raw:
         return ""
-    parsed = urlparse(raw)
+    try:
+        parsed = urlparse(raw)
+        _ = parsed.port
+    except ValueError:
+        return ""
     if not parsed.scheme or not parsed.netloc:
         return ""
     path = re.sub(
@@ -293,7 +297,11 @@ def extract_external_guideline_urls(text: str) -> list[str]:
         context = " ".join(lines[max(0, i - 1) : min(len(lines), i + 2)])
         for raw_u in raw_urls:
             u = raw_u.rstrip(".,;:!?、。)]}）」』】>")
-            parsed = urlparse(u)
+            try:
+                parsed = urlparse(u)
+                _ = parsed.port
+            except ValueError:
+                continue
             if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
                 continue
             host = parsed.hostname.lower()
