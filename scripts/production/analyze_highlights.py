@@ -20,10 +20,16 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 from urllib.parse import parse_qs, urlparse
 import yaml
 
 BASE_DIR = Path(__file__).resolve().parents[2]
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from scripts.common.runtime import resolve_ytdlp_executable  # noqa: E402
+
 CHANNELS_PATH = BASE_DIR / "config" / "channels.yaml"
 WORK_DIR = BASE_DIR / "work" / "clips"
 JST = timezone(timedelta(hours=9))
@@ -100,7 +106,7 @@ def fetch_latest_archive_url(channel_url: str) -> str | None:
     for suffix in ("/streams", "/videos"):
         p = subprocess.run(
             [
-                "yt-dlp",
+                resolve_ytdlp_executable(),
                 "--flat-playlist",
                 "--playlist-end",
                 "6",
@@ -133,7 +139,7 @@ def fetch_latest_archive_url(channel_url: str) -> str | None:
 
 def fetch_video_meta(url: str) -> dict:
     p = subprocess.run(
-        ["yt-dlp", "--dump-single-json", "--skip-download", "--no-warnings", "--no-playlist", url],
+        [resolve_ytdlp_executable(), "--dump-single-json", "--skip-download", "--no-warnings", "--no-playlist", url],
         capture_output=True,
         text=True,
         timeout=35,
@@ -261,7 +267,7 @@ def process_channel(
 
     sub_proc = subprocess.run(
         [
-            "yt-dlp",
+            resolve_ytdlp_executable(),
             "--skip-download",
             "--force-overwrites",
             "--write-auto-subs",

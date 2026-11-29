@@ -25,6 +25,7 @@ BASE_DIR = Path(__file__).resolve().parents[2]
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
+from scripts.common.runtime import resolve_ytdlp_executable  # noqa: E402
 from scripts.common.settings import (  # noqa: E402
     DEFAULT_SETTINGS_PATH,
     LEGACY_UPLOAD_CONFIG_PATH,
@@ -256,7 +257,7 @@ def run_health_checks(
 def get_ytdlp_version() -> str:
     """ローカルの yt-dlp バージョンを取得する（取得失敗時は unknown）。"""
     try:
-        p = subprocess.run(["yt-dlp", "--version"], capture_output=True, text=True, timeout=5)
+        p = subprocess.run([resolve_ytdlp_executable(), "--version"], capture_output=True, text=True, timeout=5)
         if p.returncode == 0 and p.stdout.strip():
             return p.stdout.strip()
     except Exception:

@@ -24,6 +24,11 @@ import urllib.request
 import yaml
 
 BASE_DIR = Path(__file__).resolve().parents[2]
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from scripts.common.runtime import resolve_ytdlp_executable  # noqa: E402
+
 CANDIDATES_PATH = BASE_DIR / "config" / "candidates.yaml"
 EVIDENCE_ROOT = BASE_DIR / "work" / "evidence"
 JST = timezone(timedelta(hours=9))
@@ -110,7 +115,7 @@ def capture_one(cand: dict) -> dict:
 
     video_url = cand["sample_video"]["url"]
     p = subprocess.run(
-        ["yt-dlp", "--dump-single-json", "--skip-download", "--no-warnings", "--no-playlist", video_url],
+        [resolve_ytdlp_executable(), "--dump-single-json", "--skip-download", "--no-warnings", "--no-playlist", video_url],
         capture_output=True,
         text=True,
         timeout=35,
