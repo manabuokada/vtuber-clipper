@@ -39,7 +39,13 @@ def get_duration(path: Path) -> float:
         ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(path)],
         capture_output=True, text=True,
     )
-    return float(p.stdout.strip())
+    if p.returncode != 0 or not p.stdout.strip():
+        detail = (p.stderr or p.stdout or f"exit {p.returncode}").strip()
+        raise RuntimeError(f"ffprobe による動画長取得に失敗しました ({path.name}): {detail}")
+    try:
+        return float(p.stdout.strip())
+    except ValueError as e:
+        raise RuntimeError(f"ffprobe の動画長出力を解析できません ({path.name}): {p.stdout.strip()!r}") from e
 
 
 def get_stream_duration(path: Path, stream_selector: str) -> float:

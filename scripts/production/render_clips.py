@@ -11,7 +11,9 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import re
 import subprocess
+import sys
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 CLIPS_DIR = BASE_DIR / "work" / "clips"
@@ -27,6 +29,20 @@ def get_duration(path: Path) -> float:
         return float(p.stdout.strip())
     except Exception:
         return 45.0
+
+
+def sanitize_drawtext(text: str) -> str:
+    """ffmpeg drawtext フィルタへ安全に渡せるよう改行・制御文字・フィルタ特殊文字を正規化する。"""
+    cleaned = re.sub(r"[\r\n\t]+", " ", str(text or "")).strip()
+    cleaned = re.sub(r"[\x00-\x1f\x7f]", "", cleaned)
+    return (
+        cleaned.replace("\\", "\\\\")
+        .replace(":", "\\:")
+        .replace("'", "\\'")
+        .replace(";", "\\;")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+    )
 
 
 def get_jp_font() -> str:
@@ -77,17 +93,21 @@ def render_one(clip_dir: Path, font_path: str) -> tuple[str, bool, str]:
         headline = t.replace("【新人VTuber切り抜き】", "").replace("【新人ご当地VTuber切り抜き】", "").split("【")[0].strip()[:26]
 
     mid_s = max(2.0, dur * 0.45)
-    safe_headline = headline.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+    safe_headline = sanitize_drawtext(headline)
+    safe_font = sanitize_drawtext(font_path)
     thumb_vf = (
         f"scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,"
         f"drawbox=x=0:y=0:w=1280:h=110:color=black@0.72:t=fill,"
-        f"drawtext=fontfile={font_path}:expansion=none:text='{safe_headline}':fontcolor=#FFE600:fontsize=40:"
+        f"drawtext=fontfile='{safe_font}':expansion=none:text='{safe_headline}':fontcolor=#FFE600:fontsize=40:"
         f"borderw=4:bordercolor=#101010:x=(w-text_w)/2:y=34"
     )
-    subprocess.run(
+    tr = subprocess.run(
         ["ffmpeg", "-y", "-ss", f"{mid_s:.2f}", "-i", str(raw), "-vframes", "1", "-vf", thumb_vf, "-q:v", "2", str(thumb), "-loglevel", "error"],
         capture_output=True,
+        text=True,
     )
+    if tr.returncode != 0 or not thumb.exists():
+        print(f"[警告] サムネイル生成に失敗しました ({handle}): {(tr.stderr or '').strip()[:200]}", file=sys.stderr)
 
     size_mb = out.stat().st_size / (1024 * 1024)
     return handle, True, f"{size_mb:.1f} MB ({dur:.1f}s)"
@@ -97,6 +117,10 @@ def main():
     parser = argparse.ArgumentParser(description="切り抜き動画一括レンダリング")
     parser.add_argument("handles", nargs="*", help="対象ハンドル（省略時は全フォルダ）")
     args = parser.parse_args()
+
+    if not CLIPS_DIR.exists():
+        print(f"[注意] クリップ作業ディレクトリが存在しません: {CLIPS_DIR}", file=sys.stderr)
+        return
 
     if args.handles:
         dirs = [CLIPS_DIR / h.lstrip("@") for h in args.handles]
