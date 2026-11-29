@@ -191,7 +191,7 @@ uv pip install -r requirements.txt
 
 - **GitHub Actions CI**（[.github/workflows/ci.yml](.github/workflows/ci.yml)）: PR 作成・更新時および `main` への push 時に全テストを自動実行します。
 - **Dependabot**（[.github/dependabot.yml](.github/dependabot.yml)）: `requirements*.txt` および GitHub Actions の更新 PR を週次で自動作成します。
-- **CodeRabbit**（[.coderabbit.yaml](.coderabbit.yaml)）: PR 作成時に日本語での自動コードレビューおよび秘匿・安全観点チェックを実行します。
+- **CodeRabbit**（[.coderabbit.yaml](.coderabbit.yaml)）: PR 作成時に日本語での自動コードレビューおよび秘匿・安全観点チェックを実行します（※ドラフト PR およびタイトルに `WIP` / `DO NOT MERGE` / `[skip review]` を含む PR は自動レビュー対象外のため、秘匿・安全チェックも実行されません）。
 
 ## Git 管理ルール（コミット対象外）
 
