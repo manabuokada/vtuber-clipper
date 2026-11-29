@@ -6,6 +6,12 @@ version: 1
 discovery:
   # 探索モード: default / newcomer / micro_debut
   mode: micro_debut
+  # 検索ソート順: relevance（関連度順） / date（新着順 sp=CAI%3D） / both（併用・推奨）
+  search_sort: both
+  # 登録者数フィルタ通過候補のチャンネル概要欄（/about）も切り抜き規約チェックに含めるか
+  check_channel_about: true
+  # 抽出した外部ガイドラインURL（lit.link 等）の本文まで軽量取得して補助判定するか（false の場合はURL抽出・保存のみ）
+  fetch_external_guideline: false
   # 登録者数上限（狙いたい規模帯に合わせて調整。例: 100 / 1000 / 5000）
   max_subscribers: 5000
   # 登録者数下限（0 で下限なし）
