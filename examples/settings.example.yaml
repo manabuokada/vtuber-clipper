@@ -33,3 +33,21 @@ saturation:
   min_subscribers: null
   # 登録者数非公開チャンネルを対象に含めるか（null の場合は discovery.allow_unknown_subscribers を継承）
   allow_unknown_subscribers: null
+
+# YouTube 動画メタデータ・タグ共通設定（scripts/publish/metadata_utils.py, upload_youtube.py）
+metadata:
+  # 全動画へ自動マージする共通ベースタグ（# なしで指定）
+  base_tags:
+    - Shorts
+    - VTuber切り抜き
+    - 新人VTuber
+    - 個人勢VTuber
+  # 概要欄へ自動補完する共通ハッシュタグ（上限の範囲内で不足分のみ追記）
+  base_hashtags:
+    - "#新人VTuber"
+    - "#VTuber切り抜き"
+    - "#Shorts"
+  # YouTube タグ総文字数上限（超過時は優先度の低い末尾タグから自動トリム）
+  max_tags_total_chars: 500
+  # 概要欄ハッシュタグの推奨上限数
+  max_description_hashtags: 8

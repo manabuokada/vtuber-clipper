@@ -16,6 +16,14 @@ channels:
     description_sha256: '0000000000000000000000000000000000000000000000000000000000000000'
     external_guideline_urls: []
   clip_tag: '#サンプル切り抜き'
+  # YouTube 投稿時に自動マージされるチャンネル固有タグ（任意・配信者名や別名など）
+  default_tags:
+  - サンプルVTuber
+  - SampleVTuber
+  # 管理用の分類タグ（任意・将来の Web UI 絞り込みや反響集計向け）
+  category_tags:
+  - 雑談
+  - 個人勢
   rules:
     required_credit: 元配信URL・チャンネルURLを概要欄に明記
     exclude:

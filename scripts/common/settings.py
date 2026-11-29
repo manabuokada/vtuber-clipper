@@ -29,6 +29,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "min_subscribers": None,  # 未指定時は discovery.min_subscribers を継承
         "allow_unknown_subscribers": None,  # 未指定時は discovery.allow_unknown_subscribers を継承
     },
+    "metadata": {
+        "base_tags": ["Shorts", "VTuber切り抜き", "新人VTuber", "個人勢VTuber"],
+        "base_hashtags": ["#新人VTuber", "#VTuber切り抜き", "#Shorts"],
+        "max_tags_total_chars": 500,
+        "max_description_hashtags": 8,
+    },
 }
 
 
@@ -164,3 +170,23 @@ def matches_subscriber_bounds(
     if subscribers > max_subscribers:
         return False
     return True
+
+
+def resolve_metadata_config(settings: dict[str, Any]) -> dict[str, Any]:
+    """metadata セクション（共通タグ・ハッシュタグ・上限値）を正規化して返す。"""
+    cfg = settings.get("metadata") or {}
+    defaults = DEFAULT_SETTINGS["metadata"]
+    raw_base_tags = cfg.get("base_tags") if cfg.get("base_tags") is not None else defaults["base_tags"]
+    raw_base_hashtags = (
+        cfg.get("base_hashtags") if cfg.get("base_hashtags") is not None else defaults["base_hashtags"]
+    )
+    return {
+        "base_tags": [str(t).strip() for t in raw_base_tags if str(t).strip()],
+        "base_hashtags": [str(t).strip() for t in raw_base_hashtags if str(t).strip()],
+        "max_tags_total_chars": int(
+            _pick(None, cfg.get("max_tags_total_chars"), defaults["max_tags_total_chars"])
+        ),
+        "max_description_hashtags": int(
+            _pick(None, cfg.get("max_description_hashtags"), defaults["max_description_hashtags"])
+        ),
+    }
