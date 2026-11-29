@@ -1,0 +1,38 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+
+language: "ja-JP"
+
+reviews:
+  profile: "chill"
+  poem: false
+  collapse_walkthrough: true
+  high_level_summary: true
+
+  auto_review:
+    enabled: true
+    drafts: false
+    ignore_title_keywords:
+      - "WIP"
+      - "DO NOT MERGE"
+      - "[skip review]"
+
+  path_instructions:
+    - path: "**/*"
+      instructions: |
+        このリポジトリは Public リポジトリです。以下の秘匿・プライバシー情報が差分へ混入していないか必ず確認してください。
+        - 認証情報、API キー、OAuth トークン、Webhook URL / トークン
+        - 個人メールアドレス、ローカル絶対パス（例: /home/..., /Users/..., C:\...）
+        - 実運用固有の YouTube チャンネル ID・動画 ID・Google フォーム URL などの第三者／実運用データ
+
+    - path: "scripts/publish/**/*.py"
+      instructions: |
+        YouTube 投稿および外部通知の安全ガードレールが維持されているか確認してください。
+        - 動画公開設定のデフォルトが private であり、誤って自動公開される経路がないこと
+        - チャンネルロック、必須クレジット（元配信 URL）、必須 clip_tag、外部通報先 URL、非 HTTPS URL チェックがバイパスされないこと
+        - 例外・エラーログや通知メッセージに Webhook トークンや機密情報が露出しないこと
+
+    - path: "tests/**/*.py"
+      instructions: |
+        テストコードの品質と再現性を確認してください。
+        - 各テストに意図・確認観点が分かる日本語 docstring またはコメントが記載されていること
+        - ローカルの config/ ディレクトリ、実認証情報、外部ネットワーク、第三者映像に依存せず CI 上で再現可能であること
