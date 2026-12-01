@@ -76,6 +76,7 @@ class _FakeYouTubeClient:
 
 
 def test_extract_youtube_channel_ids_dedup_and_order():
+    """HTML から YouTube チャンネル ID を重複排除・出現順維持で抽出できることを確認する。"""
     html = """
     <a href="https://www.youtube.com/channel/UCaaaaaaaaaaaaaaaaaaaaaa">A</a>
     <a href="https://youtube.com/channel/UCbbbbbbbbbbbbbbbbbbbbbb">B</a>
@@ -89,6 +90,7 @@ def test_extract_youtube_channel_ids_dedup_and_order():
 
 
 def test_fetch_external_source_channel_ids_handles_unknown_source():
+    """未対応の外部ソース名を指定した場合に例外で落ちず失敗リストへ記録されることを確認する。"""
     ids, failures = fetch_external_source_channel_ids(["unknown_source"])
     assert ids == []
     assert len(failures) == 1
@@ -96,6 +98,7 @@ def test_fetch_external_source_channel_ids_handles_unknown_source():
 
 
 def test_parse_iso8601_duration():
+    """ISO 8601 形式の再生時間文字列が正しく秒数へ変換され、不正値は None になることを確認する。"""
     assert parse_iso8601_duration("PT1H2M3S") == 3723
     assert parse_iso8601_duration("PT45M") == 2700
     assert parse_iso8601_duration("P1DT2H") == 93600
@@ -104,6 +107,7 @@ def test_parse_iso8601_duration():
 
 
 def test_inspect_channels_via_api_filters_and_handles_upcoming():
+    """API 探索で登録者数・総動画数上限フィルタが機能し、待機所でも /about から候補抽出できることを確認する。"""
     channels = [
         # 通過対象: 登録者120・動画数10・待機所でも /about に切り抜きタグあり
         {
@@ -188,6 +192,7 @@ def test_inspect_channels_via_api_filters_and_handles_upcoming():
 
 
 def test_enrich_pending_candidates_updates_only_unenriched():
+    """Stage 2 精査が未精査候補のみを更新し、配信中・待機所（is_live）は pending_archive 扱いになることを確認する。"""
     candidates = [
         {
             "id": "UC_a",
@@ -201,7 +206,7 @@ def test_enrich_pending_candidates_updates_only_unenriched():
             "status": "pending_review",
             "has_ja_subs": None,
             "has_live_chat": None,
-            "sample_video": {"id": "vid_upcoming"},
+            "sample_video": {"id": "vid_live"},
         },
         {
             "id": "UC_c",
@@ -214,7 +219,9 @@ def test_enrich_pending_candidates_updates_only_unenriched():
 
     def fake_inspect(vid: str):
         if vid == "vid_ok":
-            return {"subtitles": {"live_chat": [{}]}, "automatic_captions": {"ja": [{}]}}
+            return {"live_status": "was_live", "subtitles": {"live_chat": [{}]}, "automatic_captions": {"ja": [{}]}}
+        if vid == "vid_live":
+            return {"live_status": "is_live", "subtitles": {}, "automatic_captions": {}}
         return None
 
     summary = enrich_pending_candidates(candidates, inspect_fn=fake_inspect)
@@ -228,6 +235,7 @@ def test_enrich_pending_candidates_updates_only_unenriched():
 
 
 def test_resolve_discovery_config_source_and_max_video_count():
+    """resolve_discovery_config が source および max_video_count の指定値を正しく解決することを確認する。"""
     cfg = resolve_discovery_config(
         DEFAULT_SETTINGS,
         source="vtuberdiscovery",

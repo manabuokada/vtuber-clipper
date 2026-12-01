@@ -596,6 +596,7 @@ def main():
 
     new_candidates: list[dict[str, Any]] = []
     source_mode = cfg["source"]
+    fallback_to_youtube = False
 
     # Stage 1: 外部新人ディレクトリ ＋ YouTube Data API v3
     if source_mode in {"vtuberdiscovery", "all"}:
@@ -619,8 +620,9 @@ def main():
         if ext_ids:
             yt_client = build_youtube_readonly_client(api_key=args.api_key, token_path=TOKEN_PATH)
             if yt_client is None:
+                fallback_to_youtube = True
                 print(
-                    "[警告] YouTube Data API v3 クライアントを初期化できませんでした（YOUTUBE_API_KEY または config/token.json を確認してください）",
+                    "[警告] YouTube Data API v3 クライアントを初期化できなかったため、既存の YouTube 検索（yt-dlp）へフォールバックします。",
                     file=sys.stderr,
                 )
             else:
@@ -634,6 +636,9 @@ def main():
                     min_subscribers=cfg["min_subscribers"],
                     allow_unknown_subscribers=cfg["allow_unknown_subscribers"],
                     require_strong_welcome=cfg["require_strong_welcome"],
+                    fetch_external_guideline=cfg["fetch_external_guideline"],
+                    extract_external_urls_fn=extract_external_guideline_urls,
+                    fetch_url_text_fn=fetch_url_text,
                     max_video_count=cfg["max_video_count"],
                     min_date=cfg["min_date"],
                     discovery_source="vtuberdiscovery",
@@ -647,8 +652,8 @@ def main():
                         f"matched={api_stats['matched']}"
                     )
 
-    # 既存フロー: YouTube 検索 ＋ yt-dlp
-    if source_mode in {"youtube", "all"}:
+    # 既存フロー: YouTube 検索 ＋ yt-dlp（API 未認証時のフォールバック含む）
+    if source_mode in {"youtube", "all"} or fallback_to_youtube:
         search_specs = build_search_specs(cfg["mode"], search_sort=cfg["search_sort"])
         if not args.quiet:
             print(

@@ -98,10 +98,12 @@ def fetch_channels_metadata(yt_client: Any, channel_ids: list[str]) -> list[dict
 def fetch_latest_videos_for_channels(
     yt_client: Any,
     channel_items: list[dict[str, Any]],
-) -> dict[str, dict[str, Any]]:
-    """各チャンネルの uploads プレイリストから最新動画を取得し、channel_id -> video_item の辞書を返す。"""
+) -> tuple[dict[str, dict[str, Any]], set[str]]:
+    """各チャンネルの uploads プレイリストから最新動画を取得し、(channel_id -> video_item, 取得失敗 channel_id 集合) を返す。"""
     ch_to_vid: dict[str, str] = {}
+    vid_to_ch: dict[str, str] = {}
     vid_ids: list[str] = []
+    failed_cids: set[str] = set()
 
     for ch in channel_items:
         cid = ch.get("id")
@@ -123,8 +125,10 @@ def fetch_latest_videos_for_channels(
                 vid = (pl_items[0].get("contentDetails") or {}).get("videoId")
                 if vid:
                     ch_to_vid[cid] = vid
+                    vid_to_ch[vid] = cid
                     vid_ids.append(vid)
         except Exception:
+            failed_cids.add(cid)
             continue
 
     vid_map: dict[str, dict[str, Any]] = {}
@@ -143,9 +147,12 @@ def fetch_latest_videos_for_channels(
                 if v.get("id"):
                     vid_map[v["id"]] = v
         except Exception:
+            for vid in batch:
+                if vid in vid_to_ch:
+                    failed_cids.add(vid_to_ch[vid])
             continue
 
-    return {cid: vid_map[vid] for cid, vid in ch_to_vid.items() if vid in vid_map}
+    return {cid: vid_map[vid] for cid, vid in ch_to_vid.items() if vid in vid_map}, failed_cids
 
 
 def inspect_channels_via_api(
@@ -159,6 +166,9 @@ def inspect_channels_via_api(
     min_subscribers: int = 0,
     allow_unknown_subscribers: bool = False,
     require_strong_welcome: bool = False,
+    fetch_external_guideline: bool = False,
+    extract_external_urls_fn: Callable[[str], list[str]] | None = None,
+    fetch_url_text_fn: Callable[..., tuple[str | None, str | None]] | None = None,
     max_video_count: int | None = None,
     min_date: str = "",
     discovery_source: str = "vtuberdiscovery",
@@ -189,6 +199,7 @@ def inspect_channels_via_api(
         st = ch.get("statistics") or {}
         ch_name = str(sn.get("title") or "")
         if exclude_pattern.search(ch_name):
+            known_ids.add(cid)
             continue
 
         subs = None if st.get("hiddenSubscriberCount") else _safe_int(st.get("subscriberCount"))
@@ -198,20 +209,26 @@ def inspect_channels_via_api(
             min_subscribers=min_subscribers,
             allow_unknown_subscribers=allow_unknown_subscribers,
         ):
+            known_ids.add(cid)
             continue
 
         video_count = _safe_int(st.get("videoCount"))
         if max_video_count is not None and video_count is not None and video_count > max_video_count:
+            # --source all 時に後続の検索経路へ上限超過チャンネルが再流入しないよう実行中セットへ記録
+            known_ids.add(cid)
             continue
 
         prefiltered.append(ch)
 
     stats_summary["passed_prefilter"] = len(prefiltered)
-    latest_videos = fetch_latest_videos_for_channels(yt_client, prefiltered)
+    latest_videos, failed_video_cids = fetch_latest_videos_for_channels(yt_client, prefiltered)
 
     new_candidates: list[dict[str, Any]] = []
     for ch in prefiltered:
         cid = ch["id"]
+        if cid in failed_video_cids:
+            # 一時的な API 取得失敗時は不完全な候補を保存せず、次回再取得対象に残す
+            continue
         sn = ch.get("snippet") or {}
         st = ch.get("statistics") or {}
         ch_name = str(sn.get("title") or "")
@@ -238,10 +255,18 @@ def inspect_channels_via_api(
         if min_date and vdate and vdate < min_date:
             continue
 
+        external_texts: list[tuple[str, str]] = []
+        if fetch_external_guideline and extract_external_urls_fn and fetch_url_text_fn:
+            ext_candidates = extract_external_urls_fn(f"{vdesc}\n{about_desc}")
+            for ext_u in ext_candidates[:2]:
+                ext_txt, _ext_hash_or_err = fetch_url_text_fn(ext_u, timeout=8)
+                if ext_txt:
+                    external_texts.append((ext_u, ext_txt))
+
         eval_res = evaluate_guidelines_fn(
             video_description=vdesc,
             about_description=about_desc,
-            external_texts=[],
+            external_texts=external_texts,
             require_strong_welcome=require_strong_welcome,
         )
         if not eval_res:

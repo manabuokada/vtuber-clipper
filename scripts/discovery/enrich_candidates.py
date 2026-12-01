@@ -73,7 +73,7 @@ def enrich_pending_candidates(
         except Exception:
             meta = None
 
-        if not meta:
+        if not meta or meta.get("live_status") in {"is_upcoming", "is_live"}:
             cand["enrich_status"] = "pending_archive"
             cand["enriched_at"] = now_iso
             summary["skipped_unavailable"] += 1
@@ -88,6 +88,24 @@ def enrich_pending_candidates(
     return summary
 
 
+ENRICH_FIELDS = ("has_ja_subs", "has_live_chat", "enrich_status", "enriched_at")
+
+
+def merge_enriched_fields(
+    latest_candidates: list[dict[str, Any]],
+    updated_candidates: list[dict[str, Any]],
+) -> None:
+    """再読み込みした候補一覧に対し、Stage 2 が更新したフィールドのみを id 照合でマージする。"""
+    updated_by_id = {c["id"]: c for c in updated_candidates if c.get("id") and "enriched_at" in c}
+    for cand in latest_candidates:
+        src = updated_by_id.get(cand.get("id"))
+        if not src:
+            continue
+        for field in ENRICH_FIELDS:
+            if field in src:
+                cand[field] = src[field]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stage 2: 未精査候補の字幕・チャット有無を yt-dlp で補完")
     parser.add_argument("--data-dir", type=Path, default=None, help="共有データハブのディレクトリ（candidates.yaml を参照）")
@@ -98,7 +116,10 @@ def main() -> None:
     cand_path = args.candidates_path or (args.data_dir / "candidates.yaml" if args.data_dir else CANDIDATES_PATH)
     data = load_candidates(cand_path)
     summary = enrich_pending_candidates(data["candidates"], force=args.force)
-    save_candidates(cand_path, data)
+    # 並行編集（承認・却下等）を失わないよう保存直前に再読み込みし、更新フィールドのみマージする
+    latest_data = load_candidates(cand_path)
+    merge_enriched_fields(latest_data["candidates"], data["candidates"])
+    save_candidates(cand_path, latest_data)
     print(
         f"Stage 2 精査完了: target={summary['target']}, "
         f"enriched={summary['enriched']}, skipped_unavailable={summary['skipped_unavailable']}"
