@@ -35,10 +35,16 @@ from scripts.common.settings import (  # noqa: E402
     resolve_notification_urls,
 )
 from scripts.discovery.capture_evidence import fetch_url_text  # noqa: E402
+from scripts.discovery.external_sources import fetch_external_source_channel_ids  # noqa: E402
+from scripts.discovery.youtube_api_discovery import (  # noqa: E402
+    build_youtube_readonly_client,
+    inspect_channels_via_api,
+)
 from scripts.publish.notify_alert import send_alert  # noqa: E402
 
 CHANNELS_PATH = BASE_DIR / "config" / "channels.yaml"
 CANDIDATES_PATH = BASE_DIR / "config" / "candidates.yaml"
+TOKEN_PATH = BASE_DIR / "config" / "token.json"
 
 # YouTube 検索 URL のアップロード日順ソートパラメータ（yt-dlp は ytsearchdate 非対応のため URL 経由で指定）
 YOUTUBE_DATE_SORT_SP = "CAI%3D"
@@ -184,6 +190,7 @@ def load_yaml(path: Path, key: str) -> dict:
 
 
 def save_yaml(path: Path, data: dict):
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         yaml.safe_dump(data, allow_unicode=True, sort_keys=False, width=120),
         encoding="utf-8",
@@ -379,6 +386,38 @@ def evaluate_candidate_guidelines(
     }
 
 
+def notify_new_candidates(
+    candidates: list[dict[str, Any]],
+    *,
+    notify_url: str | None,
+    no_notify: bool = False,
+) -> bool:
+    """新規候補が見つかった場合に Webhook へ概要一覧を通知する。"""
+    if not candidates or no_notify or not notify_url:
+        return False
+    lines = [f"新規 VTuber 候補を {len(candidates)} 件発見しました（自動承認なし・要人間確認）。"]
+    for c in candidates[:8]:
+        ok_mark = "★明示OK" if c.get("explicit_clip_ok") else "言及あり"
+        subs = c.get("subscribers")
+        vc = c.get("video_count")
+        pub = c.get("channel_published_at") or "不明"
+        tag = c.get("clip_tag") or "-"
+        lines.append(
+            f"- [{ok_mark}] {c.get('name')} ({c.get('handle') or c.get('id')}) | "
+            f"登録者:{subs} / 動画:{vc} / 開設:{pub} / タグ:{tag}\n  {c.get('channel_url')}"
+        )
+    if len(candidates) > 8:
+        lines.append(f"...他 {len(candidates) - 8} 件（candidates.yaml を参照）")
+    return send_alert(
+        notify_url,
+        title=f"新規 VTuber 候補を {len(candidates)} 件発見",
+        message="\n".join(lines),
+        severity="info",
+        action_hint="ローカルで Stage 2 精査・競合チェック・証跡保全を行い、問題なければ承認してください。",
+        source="discover_candidates.py",
+    )
+
+
 def notify_search_failures(
     failures: list[tuple[str, str]],
     *,
@@ -460,6 +499,12 @@ def main():
     )
     parser.add_argument("--mode", choices=["default", "newcomer", "micro_debut"], default=None, help="探索モード")
     parser.add_argument(
+        "--source",
+        choices=["youtube", "vtuberdiscovery", "all"],
+        default=None,
+        help="探索ソース（youtube: YouTube検索 / vtuberdiscovery: 外部新人ディレクトリ＋API v3 / all: 両方）",
+    )
+    parser.add_argument(
         "--search-sort",
         choices=["relevance", "date", "both"],
         default=None,
@@ -481,6 +526,7 @@ def main():
     parser.add_argument("--workers", type=int, default=None, help="並列数")
     parser.add_argument("--max-subs", type=int, default=None, help="登録者数上限（新人・個人勢向け）")
     parser.add_argument("--min-subs", type=int, default=None, help="登録者数下限")
+    parser.add_argument("--max-video-count", type=int, default=None, help="総動画数上限（新人絞り込み用）")
     parser.add_argument(
         "--allow-unknown-subs",
         action=argparse.BooleanOptionalAction,
@@ -494,14 +540,31 @@ def main():
         default=None,
         help="『切り抜き大歓迎/OK』等の明示文言を必須にする",
     )
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="共有データハブのディレクトリ（配下の channels.yaml / candidates.yaml を使用）",
+    )
+    parser.add_argument("--channels-path", type=Path, default=None, help="channels.yaml の明示パス")
+    parser.add_argument("--candidates-path", type=Path, default=None, help="candidates.yaml の明示パス")
+    parser.add_argument("--api-key", default=None, help="YouTube Data API v3 キー（未指定時は YOUTUBE_API_KEY / token.json）")
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Public CI 向け：標準出力に配信者名・URL等の固有名詞を出さず件数・ステータスのみ出力",
+    )
+    parser.add_argument("--notify", action="store_true", help="新規候補発見時に Webhook 通知を送信する")
+    parser.add_argument("--notify-url", default=None, help="新規候補通知先 Webhook URL（未指定時は settings.yaml / 環境変数から解決）")
     parser.add_argument("--alert-url", default=None, help="異常通知先 Webhook URL（未指定時は settings.yaml から解決）")
-    parser.add_argument("--no-notify", action="store_true", help="タイムアウト・エラー時の Webhook 通知をスキップ")
+    parser.add_argument("--no-notify", action="store_true", help="タイムアウト・エラー時および新規候補通知をすべてスキップ")
     args = parser.parse_args()
 
     settings = load_settings(args.settings)
     cfg = resolve_discovery_config(
         settings,
         mode=args.mode,
+        source=args.source,
         search_sort=args.search_sort,
         check_channel_about=args.check_channel_about,
         fetch_external_guideline=args.fetch_external_guideline,
@@ -509,180 +572,266 @@ def main():
         workers=args.workers,
         max_subscribers=args.max_subs,
         min_subscribers=args.min_subs,
+        max_video_count=args.max_video_count,
         allow_unknown_subscribers=args.allow_unknown_subs,
         min_date=args.min_date,
         require_strong_welcome=args.require_strong_welcome,
     )
-    alert_url = resolve_notification_urls(
+    notif_urls = resolve_notification_urls(
         settings,
         legacy_upload_config_path=LEGACY_UPLOAD_CONFIG_PATH,
+        cli_notify_url=args.notify_url,
         cli_alert_url=args.alert_url,
-    )["alert_webhook_url"]
+    )
+    notify_url = notif_urls["notify_webhook_url"]
+    alert_url = notif_urls["alert_webhook_url"]
     exclude_pattern = build_exclude_pattern(cfg["extra_exclude_keywords"])
-    search_specs = build_search_specs(cfg["mode"], search_sort=cfg["search_sort"])
 
-    ch_data = load_yaml(CHANNELS_PATH, "channels")
-    cand_data = load_yaml(CANDIDATES_PATH, "candidates")
+    channels_path = args.channels_path or (args.data_dir / "channels.yaml" if args.data_dir else CHANNELS_PATH)
+    candidates_path = args.candidates_path or (args.data_dir / "candidates.yaml" if args.data_dir else CANDIDATES_PATH)
+
+    ch_data = load_yaml(channels_path, "channels")
+    cand_data = load_yaml(candidates_path, "candidates")
     known_ids = {c["id"] for c in ch_data["channels"]} | {c["id"] for c in cand_data["candidates"]}
 
-    print(
-        f"1) YouTube 検索（mode={cfg['mode']}, sort={cfg['search_sort']}, /about確認:{cfg['check_channel_about']}, "
-        f"登録者:{cfg['min_subscribers']}〜{cfg['max_subscribers']}, "
-        f"非公開許可:{cfg['allow_unknown_subscribers']}, 歓迎必須:{cfg['require_strong_welcome']}）..."
-    )
-    search_results_by_idx: list[list[dict]] = [[] for _ in search_specs]
-    search_failures: list[tuple[str, str]] = []
-    with ThreadPoolExecutor(max_workers=min(8, max(1, len(search_specs)))) as ex:
-        fut_to_spec = {
-            ex.submit(flat_search, spec["target"], playlist_end=spec["playlist_end"]): (idx, spec)
-            for idx, spec in enumerate(search_specs)
-        }
-        for f in as_completed(fut_to_spec):
-            idx, spec = fut_to_spec[f]
-            items, err = f.result()
-            if err:
-                search_failures.append((spec["label"], err))
-                print(f"[警告] 検索失敗 ({spec['label']}): {err}", file=sys.stderr)
-            search_results_by_idx[idx] = items
+    new_candidates: list[dict[str, Any]] = []
+    source_mode = cfg["source"]
+    fallback_to_youtube = False
 
-    raw_entries = interleave_search_results(search_results_by_idx)
+    # Stage 1: 外部新人ディレクトリ ＋ YouTube Data API v3
+    if source_mode in {"vtuberdiscovery", "all"}:
+        if not args.quiet:
+            print(
+                f"[Stage 1] 外部新人ディレクトリ（vtuberdiscovery）＋ YouTube Data API v3 で探索中 "
+                f"(登録者:{cfg['min_subscribers']}〜{cfg['max_subscribers']}, 動画数上限:{cfg['max_video_count']})..."
+            )
+        ext_ids, ext_failures = fetch_external_source_channel_ids(["vtuberdiscovery"])
+        if ext_failures:
+            notify_search_failures(
+                ext_failures,
+                total_queries=1,
+                alert_url=alert_url,
+                no_notify=args.no_notify,
+            )
+            if not args.quiet:
+                for src_name, err in ext_failures:
+                    print(f"[警告] 外部ソース取得失敗 ({src_name}): {err}", file=sys.stderr)
 
-    if search_failures:
-        notify_search_failures(
-            search_failures,
-            total_queries=len(search_specs),
-            alert_url=alert_url,
-            no_notify=args.no_notify,
-        )
+        if ext_ids:
+            yt_client = build_youtube_readonly_client(api_key=args.api_key, token_path=TOKEN_PATH)
+            if yt_client is None:
+                fallback_to_youtube = True
+                print(
+                    "[警告] YouTube Data API v3 クライアントを初期化できなかったため、既存の YouTube 検索（yt-dlp）へフォールバックします。",
+                    file=sys.stderr,
+                )
+            else:
+                api_candidates, api_stats = inspect_channels_via_api(
+                    yt_client,
+                    ext_ids,
+                    known_ids=known_ids,
+                    exclude_pattern=exclude_pattern,
+                    evaluate_guidelines_fn=evaluate_candidate_guidelines,
+                    max_subscribers=cfg["max_subscribers"],
+                    min_subscribers=cfg["min_subscribers"],
+                    allow_unknown_subscribers=cfg["allow_unknown_subscribers"],
+                    require_strong_welcome=cfg["require_strong_welcome"],
+                    fetch_external_guideline=cfg["fetch_external_guideline"],
+                    extract_external_urls_fn=extract_external_guideline_urls,
+                    fetch_url_text_fn=fetch_url_text,
+                    max_video_count=cfg["max_video_count"],
+                    min_date=cfg["min_date"],
+                    discovery_source="vtuberdiscovery",
+                )
+                new_candidates.extend(api_candidates)
+                if args.quiet:
+                    print(
+                        f"stage1_api: input={api_stats['input_channels']} "
+                        f"fetched={api_stats['fetched_channels']} "
+                        f"prefiltered={api_stats['passed_prefilter']} "
+                        f"matched={api_stats['matched']}"
+                    )
 
-    # Deduplicate by channel_id (or uploader) and pre-filter
-    to_inspect = []
-    seen_ch = set(known_ids)
-    for e in raw_entries:
-        vid = e.get("id")
-        cid = e.get("channel_id") or e.get("uploader_id") or vid
-        title = e.get("title") or ""
-        ch_name = e.get("channel") or e.get("uploader") or ""
-        dur = e.get("duration") or 0
-        if not vid or cid in seen_ch:
-            continue
-        if exclude_pattern.search(f"{ch_name} {title}"):
-            continue
-        # Prefer actual streams / talks (>= 3 min) rather than 30s promo shorts
-        if dur and dur < 180:
-            continue
-        seen_ch.add(cid)
-        to_inspect.append((vid, ch_name, title))
-        if len(to_inspect) >= cfg["max_inspect"]:
-            break
+    # 既存フロー: YouTube 検索 ＋ yt-dlp（API 未認証時のフォールバック含む）
+    if source_mode in {"youtube", "all"} or fallback_to_youtube:
+        search_specs = build_search_specs(cfg["mode"], search_sort=cfg["search_sort"])
+        if not args.quiet:
+            print(
+                f"1) YouTube 検索（mode={cfg['mode']}, sort={cfg['search_sort']}, /about確認:{cfg['check_channel_about']}, "
+                f"登録者:{cfg['min_subscribers']}〜{cfg['max_subscribers']}, "
+                f"非公開許可:{cfg['allow_unknown_subscribers']}, 歓迎必須:{cfg['require_strong_welcome']}）..."
+            )
+        search_results_by_idx: list[list[dict]] = [[] for _ in search_specs]
+        search_failures: list[tuple[str, str]] = []
+        with ThreadPoolExecutor(max_workers=min(8, max(1, len(search_specs)))) as ex:
+            fut_to_spec = {
+                ex.submit(flat_search, spec["target"], playlist_end=spec["playlist_end"]): (idx, spec)
+                for idx, spec in enumerate(search_specs)
+            }
+            for f in as_completed(fut_to_spec):
+                idx, spec = fut_to_spec[f]
+                items, err = f.result()
+                if err:
+                    search_failures.append((spec["label"], err))
+                    if not args.quiet:
+                        print(f"[警告] 検索失敗 ({spec['label']}): {err}", file=sys.stderr)
+                search_results_by_idx[idx] = items
 
-    print(f"2) 候補チャンネル {len(to_inspect)} 件の詳細・概要欄を並列チェック中...")
-    new_candidates = []
-    with ThreadPoolExecutor(max_workers=cfg["workers"]) as ex:
-        fut_map = {ex.submit(inspect_video, vid): (vid, ch, ti) for vid, ch, ti in to_inspect}
-        for f in as_completed(fut_map):
-            try:
-                d = f.result()
-            except Exception:
+        raw_entries = interleave_search_results(search_results_by_idx)
+
+        if search_failures:
+            notify_search_failures(
+                search_failures,
+                total_queries=len(search_specs),
+                alert_url=alert_url,
+                no_notify=args.no_notify,
+            )
+
+        # Deduplicate by channel_id (or uploader) and pre-filter
+        to_inspect = []
+        seen_ch = set(known_ids)
+        for e in raw_entries:
+            vid = e.get("id")
+            cid = e.get("channel_id") or e.get("uploader_id") or vid
+            title = e.get("title") or ""
+            ch_name = e.get("channel") or e.get("uploader") or ""
+            dur = e.get("duration") or 0
+            if not vid or cid in seen_ch:
                 continue
-            if not d:
-                continue
-            cid = d.get("channel_id")
-            if not cid or cid in known_ids:
-                continue
-            ch_name = d.get("channel") or d.get("uploader") or ""
-            title = d.get("title") or ""
-            desc = d.get("description") or ""
-            subs = d.get("channel_follower_count")
-
             if exclude_pattern.search(f"{ch_name} {title}"):
                 continue
-            if not matches_subscriber_bounds(
-                subs,
-                max_subscribers=cfg["max_subscribers"],
-                min_subscribers=cfg["min_subscribers"],
-                allow_unknown_subscribers=cfg["allow_unknown_subscribers"],
-            ):
+            # Prefer actual streams / talks (>= 3 min) rather than 30s promo shorts
+            if dur and dur < 180:
                 continue
-            if cfg["min_date"] and (d.get("upload_date") or "") < cfg["min_date"]:
-                continue
+            seen_ch.add(cid)
+            to_inspect.append((vid, ch_name, title))
+            if len(to_inspect) >= cfg["max_inspect"]:
+                break
 
-            about_desc = ""
-            if cfg["check_channel_about"] and d.get("channel_url"):
-                about_desc = fetch_channel_about_description(d["channel_url"])
+        if not args.quiet:
+            print(f"2) 候補チャンネル {len(to_inspect)} 件の詳細・概要欄を並列チェック中...")
+        with ThreadPoolExecutor(max_workers=cfg["workers"]) as ex:
+            fut_map = {ex.submit(inspect_video, vid): (vid, ch, ti) for vid, ch, ti in to_inspect}
+            for f in as_completed(fut_map):
+                try:
+                    d = f.result()
+                except Exception:
+                    continue
+                if not d:
+                    continue
+                cid = d.get("channel_id")
+                if not cid or cid in known_ids:
+                    continue
+                ch_name = d.get("channel") or d.get("uploader") or ""
+                title = d.get("title") or ""
+                desc = d.get("description") or ""
+                subs = d.get("channel_follower_count")
 
-            external_texts: list[tuple[str, str]] = []
-            if cfg["fetch_external_guideline"]:
-                ext_candidates = extract_external_guideline_urls(f"{desc}\n{about_desc}")
-                for ext_u in ext_candidates[:2]:
-                    ext_txt, _ext_hash_or_err = fetch_url_text(ext_u, timeout=8)
-                    if ext_txt:
-                        external_texts.append((ext_u, ext_txt))
+                if exclude_pattern.search(f"{ch_name} {title}"):
+                    continue
+                if not matches_subscriber_bounds(
+                    subs,
+                    max_subscribers=cfg["max_subscribers"],
+                    min_subscribers=cfg["min_subscribers"],
+                    allow_unknown_subscribers=cfg["allow_unknown_subscribers"],
+                ):
+                    continue
+                if cfg["min_date"] and (d.get("upload_date") or "") < cfg["min_date"]:
+                    continue
 
-            eval_res = evaluate_candidate_guidelines(
-                video_description=desc,
-                about_description=about_desc,
-                external_texts=external_texts,
-                require_strong_welcome=cfg["require_strong_welcome"],
-            )
-            if not eval_res:
-                continue
+                about_desc = ""
+                if cfg["check_channel_about"] and d.get("channel_url"):
+                    about_desc = fetch_channel_about_description(d["channel_url"])
 
-            has_ja_subs = "ja" in (d.get("subtitles") or {}) or "ja" in (d.get("automatic_captions") or {})
-            has_live_chat = "live_chat" in (d.get("subtitles") or {})
+                external_texts: list[tuple[str, str]] = []
+                if cfg["fetch_external_guideline"]:
+                    ext_candidates = extract_external_guideline_urls(f"{desc}\n{about_desc}")
+                    for ext_u in ext_candidates[:2]:
+                        ext_txt, _ext_hash_or_err = fetch_url_text(ext_u, timeout=8)
+                        if ext_txt:
+                            external_texts.append((ext_u, ext_txt))
 
-            cand = {
-                "id": cid,
-                "name": ch_name,
-                "handle": d.get("uploader_id"),
-                "channel_url": d.get("channel_url"),
-                "x_url": eval_res["x_url"],
-                "subscribers": subs,
-                "status": "pending_review",
-                "discovered_at": date.today().isoformat(),
-                "explicit_clip_ok": eval_res["explicit_clip_ok"],
-                "strong_welcome": eval_res["strong_welcome"],
-                "clip_tag": eval_res["clip_tag"],
-                "guideline_source": d.get("webpage_url"),
-                "guideline_locations": eval_res["guideline_locations"],
-                "guideline_excerpt": eval_res["guideline_excerpt"],
-                "external_guideline_urls": eval_res["external_guideline_urls"],
-                "sample_video": {
-                    "id": d.get("id"),
-                    "title": title,
-                    "url": d.get("webpage_url"),
-                    "upload_date": d.get("upload_date"),
-                    "duration_sec": d.get("duration"),
-                    "view_count": d.get("view_count"),
-                },
-                "has_ja_subs": has_ja_subs,
-                "has_live_chat": has_live_chat,
-            }
-            new_candidates.append(cand)
-            known_ids.add(cid)
+                eval_res = evaluate_candidate_guidelines(
+                    video_description=desc,
+                    about_description=about_desc,
+                    external_texts=external_texts,
+                    require_strong_welcome=cfg["require_strong_welcome"],
+                )
+                if not eval_res:
+                    continue
+
+                has_ja_subs = "ja" in (d.get("subtitles") or {}) or "ja" in (d.get("automatic_captions") or {})
+                has_live_chat = "live_chat" in (d.get("subtitles") or {})
+
+                cand = {
+                    "id": cid,
+                    "name": ch_name,
+                    "handle": d.get("uploader_id"),
+                    "channel_url": d.get("channel_url"),
+                    "x_url": eval_res["x_url"],
+                    "subscribers": subs,
+                    "discovery_source": "youtube_search",
+                    "status": "pending_review",
+                    "discovered_at": date.today().isoformat(),
+                    "explicit_clip_ok": eval_res["explicit_clip_ok"],
+                    "strong_welcome": eval_res["strong_welcome"],
+                    "clip_tag": eval_res["clip_tag"],
+                    "guideline_source": d.get("webpage_url"),
+                    "guideline_locations": eval_res["guideline_locations"],
+                    "guideline_excerpt": eval_res["guideline_excerpt"],
+                    "external_guideline_urls": eval_res["external_guideline_urls"],
+                    "sample_video": {
+                        "id": d.get("id"),
+                        "title": title,
+                        "url": d.get("webpage_url"),
+                        "upload_date": d.get("upload_date"),
+                        "duration_sec": d.get("duration"),
+                        "view_count": d.get("view_count"),
+                    },
+                    "has_ja_subs": has_ja_subs,
+                    "has_live_chat": has_live_chat,
+                }
+                new_candidates.append(cand)
+                known_ids.add(cid)
 
     new_candidates.sort(
         key=lambda x: (
-            x["explicit_clip_ok"],
-            x["has_ja_subs"],
-            x["has_live_chat"],
-            x["sample_video"].get("upload_date") or "",
+            bool(x.get("explicit_clip_ok")),
+            bool(x.get("has_ja_subs")),
+            bool(x.get("has_live_chat")),
+            (x.get("sample_video") or {}).get("upload_date") or "",
         ),
         reverse=True,
     )
 
     cand_data["candidates"].extend(new_candidates)
-    save_yaml(CANDIDATES_PATH, cand_data)
+    save_yaml(candidates_path, cand_data)
 
-    print(f"\n完了: 新規候補 {len(new_candidates)} 件を candidates.yaml に追加しました。")
+    notified = False
+    if args.notify and new_candidates:
+        notified = notify_new_candidates(
+            new_candidates,
+            notify_url=notify_url,
+            no_notify=args.no_notify,
+        )
+
+    if args.quiet:
+        print(f"done: new_candidates={len(new_candidates)} notified={str(notified).lower()}")
+        return
+
+    print(f"\n完了: 新規候補 {len(new_candidates)} 件を {candidates_path.name} に追加しました。")
     for i, c in enumerate(new_candidates, 1):
         ok_mark = "★明示OK" if c["explicit_clip_ok"] else "言及あり"
         locs = ",".join(c.get("guideline_locations") or [])
+        extra = ""
+        if c.get("video_count") is not None or c.get("channel_published_at"):
+            extra = f" | 動画数:{c.get('video_count')} | 開設:{c.get('channel_published_at')}"
         print(
-            f"{i}. [{ok_mark}] {c['name']} ({c['handle']}) | 登録者:{c['subscribers']} | "
+            f"{i}. [{ok_mark}] {c['name']} ({c['handle']}) | 登録者:{c['subscribers']}{extra} | "
             f"日本語字幕:{c['has_ja_subs']} | チャット:{c['has_live_chat']} | 検出元:{locs}"
         )
-        print(f"   動画: {c['sample_video']['title'][:50]} ({c['sample_video']['upload_date']})")
+        sv = c.get("sample_video") or {}
+        print(f"   動画: {(sv.get('title') or '')[:50]} ({sv.get('upload_date')})")
         if c.get("external_guideline_urls"):
             print(f"   外部URL: {', '.join(c['external_guideline_urls'][:2])}")
         for line in c["guideline_excerpt"][:3]:

@@ -6,6 +6,8 @@ version: 1
 discovery:
   # 探索モード: default / newcomer / micro_debut
   mode: micro_debut
+  # 探索ソース: youtube（YouTube検索） / vtuberdiscovery（外部新人ディレクトリ＋API v3） / all（両方）
+  source: youtube
   # 検索ソート順: relevance（関連度順） / date（新着順 sp=CAI%3D） / both（併用・推奨）
   search_sort: both
   # 登録者数フィルタ通過候補のチャンネル概要欄（/about）も切り抜き規約チェックに含めるか
@@ -16,6 +18,8 @@ discovery:
   max_subscribers: 5000
   # 登録者数下限（0 で下限なし）
   min_subscribers: 0
+  # 総動画数上限（新人絞り込み用。null で制限なし）
+  max_video_count: null
   # 登録者数が非公開・不明（null）のチャンネルを候補に含めるか（false で除外）
   allow_unknown_subscribers: false
   # 概要欄に「切り抜き大歓迎 / OK」等の明示文言を必須にするか
