@@ -17,11 +17,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "version": 1,
     "discovery": {
         "mode": "default",
+        "source": "youtube",  # "youtube" | "vtuberdiscovery" | "all"
         "search_sort": "both",  # "relevance" | "date" | "both"
         "check_channel_about": True,
         "fetch_external_guideline": False,
         "max_subscribers": 50000,
         "min_subscribers": 0,
+        "max_video_count": None,
         "allow_unknown_subscribers": False,
         "require_strong_welcome": False,
         "max_inspect": 24,
@@ -95,6 +97,7 @@ def resolve_discovery_config(
     settings: dict[str, Any],
     *,
     mode: str | None = None,
+    source: str | None = None,
     search_sort: str | None = None,
     check_channel_about: bool | None = None,
     fetch_external_guideline: bool | None = None,
@@ -102,6 +105,7 @@ def resolve_discovery_config(
     workers: int | None = None,
     max_subscribers: int | None = None,
     min_subscribers: int | None = None,
+    max_video_count: int | None = None,
     allow_unknown_subscribers: bool | None = None,
     min_date: str | None = None,
     require_strong_welcome: bool | None = None,
@@ -114,8 +118,13 @@ def resolve_discovery_config(
     resolved_sort = str(_pick(search_sort, cfg.get("search_sort"), defaults["search_sort"])).strip().lower()
     if resolved_sort not in {"relevance", "date", "both"}:
         resolved_sort = defaults["search_sort"]
+    resolved_source = str(_pick(source, cfg.get("source"), defaults["source"])).strip().lower()
+    if resolved_source not in {"youtube", "vtuberdiscovery", "all"}:
+        resolved_source = defaults["source"]
+    raw_max_vc = _pick(max_video_count, cfg.get("max_video_count"), defaults["max_video_count"])
     return {
         "mode": _pick(mode, cfg.get("mode"), defaults["mode"]),
+        "source": resolved_source,
         "search_sort": resolved_sort,
         "check_channel_about": bool(
             _pick(check_channel_about, cfg.get("check_channel_about"), defaults["check_channel_about"])
@@ -131,6 +140,7 @@ def resolve_discovery_config(
         "workers": int(_pick(workers, cfg.get("workers"), defaults["workers"])),
         "max_subscribers": int(_pick(max_subscribers, cfg.get("max_subscribers"), defaults["max_subscribers"])),
         "min_subscribers": int(_pick(min_subscribers, cfg.get("min_subscribers"), defaults["min_subscribers"])),
+        "max_video_count": int(raw_max_vc) if raw_max_vc is not None else None,
         "allow_unknown_subscribers": bool(
             _pick(
                 allow_unknown_subscribers,
