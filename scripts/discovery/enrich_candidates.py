@@ -21,6 +21,11 @@ BASE_DIR = Path(__file__).resolve().parents[2]
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
+from scripts.common.settings import (  # noqa: E402
+    DEFAULT_SETTINGS_PATH,
+    load_settings,
+    resolve_data_paths,
+)
 from scripts.discovery.discover_candidates import CANDIDATES_PATH, inspect_video  # noqa: E402
 
 JST = timezone(timedelta(hours=9))
@@ -108,12 +113,24 @@ def merge_enriched_fields(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stage 2: 未精査候補の字幕・チャット有無を yt-dlp で補完")
+    parser.add_argument(
+        "--settings",
+        type=Path,
+        default=DEFAULT_SETTINGS_PATH,
+        help="全体設定ファイル（デフォルト: config/settings.yaml）",
+    )
     parser.add_argument("--data-dir", type=Path, default=None, help="共有データハブのディレクトリ（candidates.yaml を参照）")
     parser.add_argument("--candidates-path", type=Path, default=None, help="candidates.yaml の明示パス")
     parser.add_argument("--force", action="store_true", help="すでに精査済みの候補も再チェックする")
     args = parser.parse_args()
 
-    cand_path = args.candidates_path or (args.data_dir / "candidates.yaml" if args.data_dir else CANDIDATES_PATH)
+    settings = load_settings(args.settings)
+    cand_path = resolve_data_paths(
+        settings,
+        data_dir=args.data_dir,
+        candidates_path=args.candidates_path,
+        default_candidates_path=CANDIDATES_PATH,
+    )["candidates_path"]
     data = load_candidates(cand_path)
     summary = enrich_pending_candidates(data["candidates"], force=args.force)
     # 並行編集（承認・却下等）を失わないよう保存直前に再読み込みし、更新フィールドのみマージする

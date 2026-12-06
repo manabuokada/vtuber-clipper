@@ -6,6 +6,7 @@ from copy import deepcopy
 import json
 import os
 from pathlib import Path
+import sys
 from typing import Any
 import yaml
 
@@ -15,6 +16,9 @@ LEGACY_UPLOAD_CONFIG_PATH = BASE_DIR / "config" / "upload_config.json"
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "version": 1,
+    "paths": {
+        "data_dir": None,  # 未指定時はデフォルト config/（Warning 出力）
+    },
     "discovery": {
         "mode": "default",
         "source": "youtube",  # "youtube" | "vtuberdiscovery" | "all"
@@ -332,4 +336,86 @@ def resolve_maintenance_config(
         "verify_after_update": bool(
             _pick(verify_after_update, yt_cfg.get("verify_after_update"), defaults["verify_after_update"])
         ),
+    }
+
+
+def resolve_data_dir(
+    settings: dict[str, Any] | None = None,
+    *,
+    data_dir: Path | str | None = None,
+    warn_on_fallback: bool = True,
+) -> Path:
+    """データディレクトリを CLI --data-dir > settings.yaml (paths.data_dir) > config/ の順で解決する。
+
+    未設定によるデフォルト config/ へのフォールバック時は、設定漏れ防止のため stderr へ Warning を出力する。
+    """
+    if data_dir is not None and str(data_dir).strip():
+        return Path(str(data_dir).strip()).expanduser()
+
+    cfg_paths = (settings or {}).get("paths") or {}
+    cfg_data_dir = cfg_paths.get("data_dir")
+    if cfg_data_dir is not None and str(cfg_data_dir).strip():
+        p = Path(str(cfg_data_dir).strip()).expanduser()
+        if not p.is_absolute():
+            p = (BASE_DIR / p).resolve()
+        return p
+
+    if warn_on_fallback:
+        print(
+            "[Warning] paths.data_dir が未設定のためデフォルトの config/ を使用します。"
+            "データハブ運用時は config/settings.yaml の paths.data_dir または --data-dir を指定してください。",
+            file=sys.stderr,
+        )
+    return BASE_DIR / "config"
+
+
+def resolve_data_paths(
+    settings: dict[str, Any] | None = None,
+    *,
+    data_dir: Path | str | None = None,
+    channels_path: Path | str | None = None,
+    candidates_path: Path | str | None = None,
+    default_channels_path: Path | None = None,
+    default_candidates_path: Path | None = None,
+    warn_on_fallback: bool = True,
+) -> dict[str, Path]:
+    """channels.yaml / candidates.yaml の実効パスを解決して返す。
+
+    優先順位:
+    1. CLI 明示パス（channels_path / candidates_path）
+    2. CLI --data-dir
+    3. settings.yaml の paths.data_dir
+    4. デフォルト（config/、未設定フォールバック時は stderr へ Warning 出力）
+    """
+    explicit_ch = Path(str(channels_path).strip()).expanduser() if channels_path and str(channels_path).strip() else None
+    explicit_cand = Path(str(candidates_path).strip()).expanduser() if candidates_path and str(candidates_path).strip() else None
+
+    # 明示パスで両方指定済みの場合は data_dir 解決（および Warning）をスキップ
+    if explicit_ch is not None and explicit_cand is not None:
+        return {
+            "channels_path": explicit_ch,
+            "candidates_path": explicit_cand,
+        }
+
+    # CLI --data-dir または settings.yaml に設定があるか確認（空白のみは未設定扱い）
+    cfg_data_dir = ((settings or {}).get("paths") or {}).get("data_dir")
+    has_configured_dir = bool(
+        (data_dir is not None and str(data_dir).strip())
+        or (cfg_data_dir is not None and str(cfg_data_dir).strip())
+    )
+
+    if has_configured_dir:
+        resolved_dir = resolve_data_dir(settings, data_dir=data_dir, warn_on_fallback=False)
+        return {
+            "channels_path": explicit_ch or (resolved_dir / "channels.yaml"),
+            "candidates_path": explicit_cand or (resolved_dir / "candidates.yaml"),
+        }
+
+    # 未設定フォールバック（既存の monkeypatch 定数があればそちらを尊重）
+    if warn_on_fallback:
+        resolve_data_dir(settings, data_dir=None, warn_on_fallback=True)
+    fallback_dir = BASE_DIR / "config"
+    return {
+        "channels_path": explicit_ch or default_channels_path or (fallback_dir / "channels.yaml"),
+        "candidates_path": explicit_cand or default_candidates_path or (fallback_dir / "candidates.yaml"),
     }

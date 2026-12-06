@@ -29,6 +29,7 @@ from scripts.common.settings import (  # noqa: E402
     LEGACY_UPLOAD_CONFIG_PATH,
     load_settings,
     matches_subscriber_bounds,
+    resolve_data_paths,
     resolve_notification_urls,
     resolve_saturation_config,
 )
@@ -230,6 +231,8 @@ def main():
         default=None,
         help="登録者数が非公開/不明（null）の候補を対象に含めるか",
     )
+    parser.add_argument("--data-dir", type=Path, default=None, help="共有データハブのディレクトリ（candidates.yaml を参照）")
+    parser.add_argument("--candidates-path", type=Path, default=None, help="candidates.yaml の明示パス")
     parser.add_argument("--alert-url", default=None, help="異常通知先 Webhook URL（未指定時は settings.yaml から解決）")
     parser.add_argument("--no-notify", action="store_true", help="タイムアウト・エラー時の Webhook 通知をスキップ")
     args = parser.parse_args()
@@ -248,13 +251,20 @@ def main():
         cli_alert_url=args.alert_url,
     )["alert_webhook_url"]
 
-    if not CANDIDATES_PATH.exists():
-        print(f"[注意] 候補ファイルが見つかりません: {CANDIDATES_PATH}", file=sys.stderr)
+    candidates_path = resolve_data_paths(
+        settings,
+        data_dir=args.data_dir,
+        candidates_path=args.candidates_path,
+        default_candidates_path=CANDIDATES_PATH,
+    )["candidates_path"]
+
+    if not candidates_path.exists():
+        print(f"[注意] 候補ファイルが見つかりません: {candidates_path}", file=sys.stderr)
         return
 
-    data = yaml.safe_load(CANDIDATES_PATH.read_text(encoding="utf-8")) or {}
+    data = yaml.safe_load(candidates_path.read_text(encoding="utf-8")) or {}
     if not isinstance(data, dict):
-        print(f"[エラー] 候補ファイルの形式が不正です: {CANDIDATES_PATH}", file=sys.stderr)
+        print(f"[エラー] 候補ファイルの形式が不正です: {candidates_path}", file=sys.stderr)
         sys.exit(1)
     cands = data.get("candidates") or []
     targets = [
@@ -275,7 +285,7 @@ def main():
         if err:
             failures.append((f"{cand.get('name')} ({cand.get('handle')})", err))
 
-    CANDIDATES_PATH.write_text(
+    candidates_path.write_text(
         yaml.safe_dump(data, allow_unicode=True, sort_keys=False, width=120),
         encoding="utf-8",
     )

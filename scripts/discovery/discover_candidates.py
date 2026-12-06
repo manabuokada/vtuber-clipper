@@ -31,6 +31,7 @@ from scripts.common.settings import (  # noqa: E402
     LEGACY_UPLOAD_CONFIG_PATH,
     load_settings,
     matches_subscriber_bounds,
+    resolve_data_paths,
     resolve_discovery_config,
     resolve_notification_urls,
 )
@@ -587,8 +588,17 @@ def main():
     alert_url = notif_urls["alert_webhook_url"]
     exclude_pattern = build_exclude_pattern(cfg["extra_exclude_keywords"])
 
-    channels_path = args.channels_path or (args.data_dir / "channels.yaml" if args.data_dir else CHANNELS_PATH)
-    candidates_path = args.candidates_path or (args.data_dir / "candidates.yaml" if args.data_dir else CANDIDATES_PATH)
+    resolved_paths = resolve_data_paths(
+        settings,
+        data_dir=args.data_dir,
+        channels_path=args.channels_path,
+        candidates_path=args.candidates_path,
+        default_channels_path=CHANNELS_PATH,
+        default_candidates_path=CANDIDATES_PATH,
+        warn_on_fallback=not args.quiet,
+    )
+    channels_path = resolved_paths["channels_path"]
+    candidates_path = resolved_paths["candidates_path"]
 
     ch_data = load_yaml(channels_path, "channels")
     cand_data = load_yaml(candidates_path, "candidates")

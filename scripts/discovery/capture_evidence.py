@@ -32,6 +32,11 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 from scripts.common.runtime import resolve_ytdlp_executable  # noqa: E402
+from scripts.common.settings import (  # noqa: E402
+    DEFAULT_SETTINGS_PATH,
+    load_settings,
+    resolve_data_paths,
+)
 
 CANDIDATES_PATH = BASE_DIR / "config" / "candidates.yaml"
 EVIDENCE_ROOT = BASE_DIR / "work" / "evidence"
@@ -364,16 +369,32 @@ def capture_one(cand: dict) -> dict:
 def main():
     parser = argparse.ArgumentParser(description="切り抜き許諾エビデンス保全ツール")
     parser.add_argument("targets", nargs="*", help="対象の handle / channel_id / name")
+    parser.add_argument(
+        "--settings",
+        type=Path,
+        default=DEFAULT_SETTINGS_PATH,
+        help="全体設定ファイル（デフォルト: config/settings.yaml）",
+    )
+    parser.add_argument("--data-dir", type=Path, default=None, help="共有データハブのディレクトリ（candidates.yaml を参照）")
+    parser.add_argument("--candidates-path", type=Path, default=None, help="candidates.yaml の明示パス")
     parser.add_argument("--all-strong", action="store_true", help="strong_welcome または explicit_clip_ok な小規模候補を全取得")
     args = parser.parse_args()
 
-    if not CANDIDATES_PATH.exists():
-        print(f"[エラー] 候補ファイルが見つかりません: {CANDIDATES_PATH}", file=sys.stderr)
+    settings = load_settings(args.settings)
+    candidates_path = resolve_data_paths(
+        settings,
+        data_dir=args.data_dir,
+        candidates_path=args.candidates_path,
+        default_candidates_path=CANDIDATES_PATH,
+    )["candidates_path"]
+
+    if not candidates_path.exists():
+        print(f"[エラー] 候補ファイルが見つかりません: {candidates_path}", file=sys.stderr)
         sys.exit(1)
 
-    data = yaml.safe_load(CANDIDATES_PATH.read_text(encoding="utf-8")) or {}
+    data = yaml.safe_load(candidates_path.read_text(encoding="utf-8")) or {}
     if not isinstance(data, dict):
-        print(f"[エラー] 候補ファイルの形式が不正です: {CANDIDATES_PATH}", file=sys.stderr)
+        print(f"[エラー] 候補ファイルの形式が不正です: {candidates_path}", file=sys.stderr)
         sys.exit(1)
     cands = data.get("candidates") or []
 
@@ -398,7 +419,7 @@ def main():
     with ThreadPoolExecutor(max_workers=4) as ex:
         results = list(ex.map(capture_one, selected))
 
-    CANDIDATES_PATH.write_text(
+    candidates_path.write_text(
         yaml.safe_dump(data, allow_unicode=True, sort_keys=False, width=120),
         encoding="utf-8",
     )
