@@ -124,6 +124,12 @@ def cmd_approve(
 ):
     ch_path = channels_path or CHANNELS_PATH
     cand_path = candidates_path or CANDIDATES_PATH
+    if ch_path.resolve() == cand_path.resolve():
+        print(
+            f"[エラー] channels_path と candidates_path に同一ファイルは指定できません: {ch_path}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     ch_data = load_yaml(ch_path, "channels")
     cand_data = load_yaml(cand_path, "candidates")
 

@@ -250,3 +250,16 @@ def test_enrich_candidates_cli_uses_settings_data_dir(tmp_path: Path, monkeypatc
     updated = yaml.safe_load(cand_path.read_text(encoding="utf-8"))
     assert updated["candidates"][0]["has_ja_subs"] is True
     assert updated["candidates"][0]["enrich_status"] == "ok"
+
+
+def test_manage_channels_approve_rejects_same_file_for_both_stores(tmp_path: Path, capsys) -> None:
+    """channels_path と candidates_path に同一ファイルを指定した場合、approve がエラー終了することを確認する。"""
+    import pytest
+
+    same_file = tmp_path / "shared.yaml"
+    same_file.write_text("version: 1\ncandidates: []\nchannels: []\n", encoding="utf-8")
+
+    with pytest.raises(SystemExit) as exc:
+        manage_channels.cmd_approve("@test_vt", channels_path=same_file, candidates_path=same_file)
+    assert exc.value.code == 1
+    assert "同一ファイルは指定できません" in capsys.readouterr().err
