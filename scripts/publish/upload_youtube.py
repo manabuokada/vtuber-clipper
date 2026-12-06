@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 from urllib.parse import urlparse
@@ -98,9 +99,56 @@ def check_channel_lock(youtube, lock_channel: bool = False) -> tuple[str, str]:
     return ch_id, ch_title
 
 
+def enforce_token_permissions(token_path: Path) -> None:
+    """POSIX 環境で既存 token.json の権限が緩い場合に 0o600 へ補正する。"""
+    if os.name != "posix" or not token_path.exists():
+        return
+    mode = stat.S_IMODE(token_path.stat().st_mode)
+    if mode & 0o077:
+        os.chmod(token_path, 0o600)
+
+
+def save_token_secure(token_path: Path, content: str) -> None:
+    """OAuth トークンを保存する。POSIX 環境では作成時から 0o600 に制限する。"""
+    token_path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        fd = os.open(
+            str(token_path),
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+            0o600,
+        )
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                fp.write(content)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+    else:
+        token_path.write_text(content, encoding="utf-8")
+
+
+def warn_if_permissive_secret(secret_path: Path) -> None:
+    """POSIX 環境で client_secret.json の権限が緩い場合（group/other に権限あり）に警告する。"""
+    if os.name != "posix" or not secret_path.exists():
+        return
+    mode = stat.S_IMODE(secret_path.stat().st_mode)
+    if mode & 0o077:
+        print(
+            f"[Warning] {secret_path} のファイル権限が緩くなっています（現在: {oct(mode)}）。"
+            f"`chmod 600 {secret_path}` で制限することを推奨します。",
+            file=sys.stderr,
+        )
+
+
 def get_authenticated_service(client_secret_path: Path, token_path: Path):
+    warn_if_permissive_secret(client_secret_path)
     creds = None
     if token_path.exists():
+        enforce_token_permissions(token_path)
         creds = Credentials.from_authorized_user_file(str(token_path), SCOPES)
 
     if not creds or not creds.valid:
@@ -120,8 +168,7 @@ def get_authenticated_service(client_secret_path: Path, token_path: Path):
             )
             creds = flow.run_local_server(port=0)
 
-        token_path.parent.mkdir(parents=True, exist_ok=True)
-        token_path.write_text(creds.to_json(), encoding="utf-8")
+        save_token_secure(token_path, creds.to_json())
 
     return build("youtube", "v3", credentials=creds)
 
