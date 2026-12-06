@@ -397,10 +397,11 @@ def resolve_data_paths(
             "candidates_path": explicit_cand,
         }
 
-    # CLI --data-dir または settings.yaml に設定があるか確認
+    # CLI --data-dir または settings.yaml に設定があるか確認（空白のみは未設定扱い）
+    cfg_data_dir = ((settings or {}).get("paths") or {}).get("data_dir")
     has_configured_dir = bool(
         (data_dir is not None and str(data_dir).strip())
-        or (((settings or {}).get("paths") or {}).get("data_dir") not in (None, ""))
+        or (cfg_data_dir is not None and str(cfg_data_dir).strip())
     )
 
     if has_configured_dir:

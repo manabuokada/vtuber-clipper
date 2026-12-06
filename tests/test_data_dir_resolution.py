@@ -15,11 +15,22 @@ from scripts.discovery import capture_evidence, check_clip_saturation, enrich_ca
 
 
 def test_resolve_data_dir_priority_and_warning(tmp_path: Path, capsys) -> None:
+    """CLI --data-dir > settings.yaml (paths.data_dir) > config/ の優先順位と未設定時 Warning を確認する。"""
     # 1. 未設定時は config/ へフォールバックし stderr に Warning を出力
     resolved_default = resolve_data_dir({}, data_dir=None, warn_on_fallback=True)
     assert resolved_default == BASE_DIR / "config"
     captured = capsys.readouterr()
     assert "[Warning]" in captured.err
+
+    # 1b. 空白のみの paths.data_dir も未設定扱いとなり、既定パスへフォールバック＋Warning 出力される
+    fallback_cand = tmp_path / "fallback_candidates.yaml"
+    resolved_blank = resolve_data_paths(
+        {"paths": {"data_dir": "   "}},
+        data_dir=None,
+        default_candidates_path=fallback_cand,
+    )
+    assert resolved_blank["candidates_path"] == fallback_cand
+    assert "[Warning]" in capsys.readouterr().err
 
     # 2. settings.yaml の paths.data_dir（絶対パス）が優先され、Warning は出ない
     hub_dir = tmp_path / "data_hub"
@@ -40,6 +51,7 @@ def test_resolve_data_dir_priority_and_warning(tmp_path: Path, capsys) -> None:
 
 
 def test_resolve_data_paths_explicit_overrides_all(tmp_path: Path, capsys) -> None:
+    """明示パス指定が CLI --data-dir および settings.yaml より最優先され、Warning が出ないことを確認する。"""
     explicit_ch = tmp_path / "custom_channels.yaml"
     explicit_cand = tmp_path / "custom_candidates.yaml"
     res = resolve_data_paths(
@@ -54,6 +66,7 @@ def test_resolve_data_paths_explicit_overrides_all(tmp_path: Path, capsys) -> No
 
 
 def test_manage_channels_cli_uses_settings_data_dir(tmp_path: Path, monkeypatch, capsys) -> None:
+    """manage_channels.py が settings.yaml の paths.data_dir 経由でハブ側 YAML を読み書きできることを確認する。"""
     hub_dir = tmp_path / "hub"
     hub_dir.mkdir()
     (hub_dir / "channels.yaml").write_text("version: 1\nchannels: []\n", encoding="utf-8")
@@ -97,6 +110,7 @@ def test_manage_channels_cli_uses_settings_data_dir(tmp_path: Path, monkeypatch,
 
 
 def test_check_clip_saturation_cli_uses_data_dir(tmp_path: Path, monkeypatch) -> None:
+    """check_clip_saturation.py で外部検索をモック化し、--data-dir 指定のハブ側 candidates.yaml へ保存されることを確認する。"""
     hub_dir = tmp_path / "hub"
     hub_dir.mkdir()
     cand_path = hub_dir / "candidates.yaml"
@@ -112,6 +126,11 @@ def test_check_clip_saturation_cli_uses_data_dir(tmp_path: Path, monkeypatch) ->
         ),
         encoding="utf-8",
     )
+    settings_path = tmp_path / "settings.yaml"
+    settings_path.write_text(
+        "version: 1\ndiscovery:\n  max_subscribers: 500\n  min_subscribers: 0\n",
+        encoding="utf-8",
+    )
 
     def fake_check_one(cand, threshold):
         cand["clip_saturation"] = {
@@ -124,10 +143,18 @@ def test_check_clip_saturation_cli_uses_data_dir(tmp_path: Path, monkeypatch) ->
         return cand, None
 
     monkeypatch.setattr(check_clip_saturation, "check_one", fake_check_one)
+    monkeypatch.setattr(check_clip_saturation, "LEGACY_UPLOAD_CONFIG_PATH", tmp_path / "missing_upload_config.json")
     monkeypatch.setattr(
         sys,
         "argv",
-        ["check_clip_saturation.py", "--data-dir", str(hub_dir), "--no-notify"],
+        [
+            "check_clip_saturation.py",
+            "--settings",
+            str(settings_path),
+            "--data-dir",
+            str(hub_dir),
+            "--no-notify",
+        ],
     )
     check_clip_saturation.main()
 
@@ -136,6 +163,7 @@ def test_check_clip_saturation_cli_uses_data_dir(tmp_path: Path, monkeypatch) ->
 
 
 def test_capture_evidence_cli_uses_data_dir(tmp_path: Path, monkeypatch) -> None:
+    """capture_evidence.py で外部取得をモック化し、--data-dir 指定のハブ側 candidates.yaml へ保存されることを確認する。"""
     hub_dir = tmp_path / "hub"
     hub_dir.mkdir()
     cand_path = hub_dir / "candidates.yaml"
@@ -151,6 +179,8 @@ def test_capture_evidence_cli_uses_data_dir(tmp_path: Path, monkeypatch) -> None
         ),
         encoding="utf-8",
     )
+    settings_path = tmp_path / "settings.yaml"
+    settings_path.write_text("version: 1\n", encoding="utf-8")
 
     def fake_capture_one(cand):
         cand["evidence"] = {"description_sha256": "deadbeef" * 8}
@@ -167,7 +197,14 @@ def test_capture_evidence_cli_uses_data_dir(tmp_path: Path, monkeypatch) -> None
     monkeypatch.setattr(
         sys,
         "argv",
-        ["capture_evidence.py", "@ev_vt", "--data-dir", str(hub_dir)],
+        [
+            "capture_evidence.py",
+            "@ev_vt",
+            "--settings",
+            str(settings_path),
+            "--data-dir",
+            str(hub_dir),
+        ],
     )
     capture_evidence.main()
 
@@ -176,6 +213,7 @@ def test_capture_evidence_cli_uses_data_dir(tmp_path: Path, monkeypatch) -> None
 
 
 def test_enrich_candidates_cli_uses_settings_data_dir(tmp_path: Path, monkeypatch) -> None:
+    """enrich_candidates.py で yt-dlp 精査をモック化し、settings.yaml の paths.data_dir 側へ保存されることを確認する。"""
     hub_dir = tmp_path / "hub"
     hub_dir.mkdir()
     cand_path = hub_dir / "candidates.yaml"
