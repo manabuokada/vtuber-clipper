@@ -17,6 +17,15 @@ import sys
 import yaml
 
 BASE_DIR = Path(__file__).resolve().parents[2]
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from scripts.common.settings import (  # noqa: E402
+    DEFAULT_SETTINGS_PATH,
+    load_settings,
+    resolve_data_paths,
+)
+
 CHANNELS_PATH = BASE_DIR / "config" / "channels.yaml"
 CANDIDATES_PATH = BASE_DIR / "config" / "candidates.yaml"
 
@@ -73,9 +82,15 @@ def build_initial_default_tags(name: str, clip_tag: str | None = None) -> list[s
     return normalize_tag_list(candidates)
 
 
-def cmd_list():
-    ch = load_yaml(CHANNELS_PATH, "channels")["channels"]
-    cand = load_yaml(CANDIDATES_PATH, "candidates")["candidates"]
+def cmd_list(
+    *,
+    channels_path: Path | None = None,
+    candidates_path: Path | None = None,
+):
+    ch_path = channels_path or CHANNELS_PATH
+    cand_path = candidates_path or CANDIDATES_PATH
+    ch = load_yaml(ch_path, "channels")["channels"]
+    cand = load_yaml(cand_path, "candidates")["candidates"]
     print(f"=== 承認済みチャンネル ({len(ch)}件) ===")
     for c in ch:
         extra_parts: list[str] = []
@@ -101,9 +116,16 @@ def cmd_list():
             print(f"  [rejected] {c.get('name')} ({c.get('handle')}) : {c.get('reject_reason', '')}")
 
 
-def cmd_approve(target: str):
-    ch_data = load_yaml(CHANNELS_PATH, "channels")
-    cand_data = load_yaml(CANDIDATES_PATH, "candidates")
+def cmd_approve(
+    target: str,
+    *,
+    channels_path: Path | None = None,
+    candidates_path: Path | None = None,
+):
+    ch_path = channels_path or CHANNELS_PATH
+    cand_path = candidates_path or CANDIDATES_PATH
+    ch_data = load_yaml(ch_path, "channels")
+    cand_data = load_yaml(cand_path, "candidates")
 
     idx, item = find_item(cand_data["candidates"], target)
     if item is None:
@@ -142,26 +164,39 @@ def cmd_approve(target: str):
     ch_data["channels"].append(approved)
     cand_data["candidates"].pop(idx)
 
-    save_yaml(CHANNELS_PATH, ch_data)
-    save_yaml(CANDIDATES_PATH, cand_data)
+    save_yaml(ch_path, ch_data)
+    save_yaml(cand_path, cand_data)
     print(f"承認しました → channels.yaml に追加: {approved['name']} ({approved['handle']})")
 
 
-def cmd_reject(target: str, reason: str):
-    cand_data = load_yaml(CANDIDATES_PATH, "candidates")
+def cmd_reject(
+    target: str,
+    reason: str,
+    *,
+    candidates_path: Path | None = None,
+):
+    cand_path = candidates_path or CANDIDATES_PATH
+    cand_data = load_yaml(cand_path, "candidates")
     _, item = find_item(cand_data["candidates"], target)
     if item is None:
         print(f"[エラー] 候補が見つかりません: {target}", file=sys.stderr)
         sys.exit(1)
     item["status"] = "rejected"
     item["reject_reason"] = reason
-    save_yaml(CANDIDATES_PATH, cand_data)
+    save_yaml(cand_path, cand_data)
     print(f"却下しました: {item['name']} ({item.get('handle')})")
 
 
-def cmd_set_tags(target: str, default_tags: list[str] | None, category_tags: list[str] | None):
+def cmd_set_tags(
+    target: str,
+    default_tags: list[str] | None,
+    category_tags: list[str] | None,
+    *,
+    channels_path: Path | None = None,
+):
     """承認済みチャンネルの default_tags / category_tags を設定・更新する。"""
-    ch_data = load_yaml(CHANNELS_PATH, "channels")
+    ch_path = channels_path or CHANNELS_PATH
+    ch_data = load_yaml(ch_path, "channels")
     _, item = find_item(ch_data["channels"], target)
     if item is None:
         print(f"[エラー] 承認済みチャンネルが見つかりません: {target}", file=sys.stderr)
@@ -170,36 +205,67 @@ def cmd_set_tags(target: str, default_tags: list[str] | None, category_tags: lis
         item["default_tags"] = normalize_tag_list(default_tags)
     if category_tags is not None:
         item["category_tags"] = normalize_tag_list(category_tags)
-    save_yaml(CHANNELS_PATH, ch_data)
+    save_yaml(ch_path, ch_data)
     print(
         f"タグを更新しました: {item['name']} ({item.get('handle')}) | "
         f"default_tags={item.get('default_tags', [])} | category_tags={item.get('category_tags', [])}"
     )
 
 
+def _add_path_args(p: argparse.ArgumentParser, *, suppress_defaults: bool = False) -> None:
+    d_settings = argparse.SUPPRESS if suppress_defaults else DEFAULT_SETTINGS_PATH
+    d_none = argparse.SUPPRESS if suppress_defaults else None
+    p.add_argument(
+        "--settings",
+        type=Path,
+        default=d_settings,
+        help="全体設定ファイル（デフォルト: config/settings.yaml）",
+    )
+    p.add_argument("--data-dir", type=Path, default=d_none, help="共有データハブのディレクトリ")
+    p.add_argument("--channels-path", type=Path, default=d_none, help="channels.yaml の明示パス")
+    p.add_argument("--candidates-path", type=Path, default=d_none, help="candidates.yaml の明示パス")
+
+
 def main():
     parser = argparse.ArgumentParser(description="切り抜き対象チャンネル管理")
+    _add_path_args(parser, suppress_defaults=False)
     sub = parser.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("list")
+    p_list = sub.add_parser("list")
+    _add_path_args(p_list, suppress_defaults=True)
     p_app = sub.add_parser("approve")
     p_app.add_argument("target", help="channel_id / handle / name")
+    _add_path_args(p_app, suppress_defaults=True)
     p_rej = sub.add_parser("reject")
     p_rej.add_argument("target", help="channel_id / handle / name")
     p_rej.add_argument("--reason", default="")
+    _add_path_args(p_rej, suppress_defaults=True)
     p_tags = sub.add_parser("set-tags", help="承認済みチャンネルの固有タグ・管理用分類タグを更新")
     p_tags.add_argument("target", help="channel_id / handle / name")
     p_tags.add_argument("--default-tags", nargs="*", default=None, help="YouTube投稿用のチャンネル固有タグ（スペースまたはカンマ区切り）")
     p_tags.add_argument("--category-tags", nargs="*", default=None, help="管理用の分類タグ（雑談・ゲーム等）")
+    _add_path_args(p_tags, suppress_defaults=True)
     args = parser.parse_args()
 
+    settings = load_settings(args.settings)
+    resolved = resolve_data_paths(
+        settings,
+        data_dir=args.data_dir,
+        channels_path=args.channels_path,
+        candidates_path=args.candidates_path,
+        default_channels_path=CHANNELS_PATH,
+        default_candidates_path=CANDIDATES_PATH,
+    )
+    channels_path = resolved["channels_path"]
+    candidates_path = resolved["candidates_path"]
+
     if args.cmd == "list":
-        cmd_list()
+        cmd_list(channels_path=channels_path, candidates_path=candidates_path)
     elif args.cmd == "approve":
-        cmd_approve(args.target)
+        cmd_approve(args.target, channels_path=channels_path, candidates_path=candidates_path)
     elif args.cmd == "reject":
-        cmd_reject(args.target, args.reason)
+        cmd_reject(args.target, args.reason, candidates_path=candidates_path)
     elif args.cmd == "set-tags":
-        cmd_set_tags(args.target, args.default_tags, args.category_tags)
+        cmd_set_tags(args.target, args.default_tags, args.category_tags, channels_path=channels_path)
 
 
 if __name__ == "__main__":
