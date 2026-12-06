@@ -118,6 +118,7 @@ def save_token_secure(token_path: Path, content: str) -> None:
             0o600,
         )
         try:
+            os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as fp:
                 fp.write(content)
         except Exception:
@@ -126,7 +127,6 @@ def save_token_secure(token_path: Path, content: str) -> None:
             except OSError:
                 pass
             raise
-        os.chmod(token_path, 0o600)
     else:
         token_path.write_text(content, encoding="utf-8")
 
