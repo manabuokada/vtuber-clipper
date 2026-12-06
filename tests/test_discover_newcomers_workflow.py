@@ -15,6 +15,7 @@ def test_discover_newcomers_workflow_has_non_cancelling_concurrency() -> None:
     assert isinstance(concurrency, dict)
     assert concurrency.get("group") == "discover-newcomers-data-hub"
     assert concurrency.get("cancel-in-progress") is False
+    assert concurrency.get("queue") == "max"
 
 
 def test_discover_newcomers_workflow_push_step_retries_and_fails_loudly() -> None:
