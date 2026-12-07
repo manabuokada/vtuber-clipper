@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import shlex
 import sys
 import pytest
 
@@ -75,7 +76,7 @@ def test_check_channel_lock_rejects_on_mismatch_with_fix_guide(tmp_path: Path, m
     err = capsys.readouterr().err
     assert "[誤爆防止停止]" in err
     assert str(custom_token) in err
-    assert f"--auth-and-lock --token {custom_token}" in err
+    assert f"--auth-and-lock --token {shlex.quote(str(custom_token))}" in err
 
 
 def test_check_channel_lock_allows_matching_and_saves_when_locking(tmp_path: Path, monkeypatch) -> None:
