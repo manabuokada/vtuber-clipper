@@ -68,13 +68,14 @@ def test_check_channel_lock_rejects_on_mismatch_with_fix_guide(tmp_path: Path, m
     monkeypatch.setattr(upload_youtube, "CONFIG_PATH", cfg_path)
     yt = _FakeYoutube("UC_OTHER", "別チャンネル")
 
+    custom_token = tmp_path / "custom_token.json"
     with pytest.raises(SystemExit) as exc:
-        upload_youtube.check_channel_lock(yt, lock_channel=False)
+        upload_youtube.check_channel_lock(yt, lock_channel=False, token_path=custom_token)
     assert exc.value.code == 1
     err = capsys.readouterr().err
     assert "[誤爆防止停止]" in err
-    assert "config/token.json" in err
-    assert "--auth-and-lock" in err
+    assert str(custom_token) in err
+    assert f"--auth-and-lock --token {custom_token}" in err
 
 
 def test_check_channel_lock_allows_matching_and_saves_when_locking(tmp_path: Path, monkeypatch) -> None:

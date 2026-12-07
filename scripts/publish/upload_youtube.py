@@ -59,7 +59,12 @@ CONFIG_PATH = CONFIG_DIR / "upload_config.json"
 CHANNELS_PATH = CONFIG_DIR / "channels.yaml"
 
 
-def check_channel_lock(youtube, lock_channel: bool = False) -> tuple[str, str]:
+def check_channel_lock(
+    youtube,
+    lock_channel: bool = False,
+    *,
+    token_path: Path | None = None,
+) -> tuple[str, str]:
     resp = youtube.channels().list(part="snippet", mine=True).execute()
     items = resp.get("items") or []
     if not items:
@@ -84,12 +89,16 @@ def check_channel_lock(youtube, lock_channel: bool = False) -> tuple[str, str]:
         print(f"投稿先チャンネルをロックしました: {ch_title} ({ch_id})")
         return ch_id, ch_title
 
+    effective_token = token_path or (CONFIG_DIR / "token.json")
+    token_arg = f" --token {effective_token}" if token_path is not None else ""
+    lock_cmd = f"./.venv/bin/python scripts/publish/upload_youtube.py --auth-and-lock{token_arg}"
+
     if not CONFIG_PATH.exists():
         print(
             f"[誤爆防止停止] 投稿先チャンネルが未ロックです（{CONFIG_PATH} が存在しません）。\n"
             "誤チャンネルへのアップロードを防ぐため処理を中止しました。\n"
             "対処法: 初回は以下のコマンドで投稿先チャンネルをロックしてから再実行してください:\n"
-            "  ./.venv/bin/python scripts/publish/upload_youtube.py --auth-and-lock",
+            f"  {lock_cmd}",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -101,7 +110,7 @@ def check_channel_lock(youtube, lock_channel: bool = False) -> tuple[str, str]:
             f"[誤爆防止停止] 投稿先チャンネルID（allowed_channel_id）が未設定です（{CONFIG_PATH}）。\n"
             "誤チャンネルへのアップロードを防ぐため処理を中止しました。\n"
             "対処法: 以下のコマンドで投稿先チャンネルをロックしてから再実行してください:\n"
-            "  ./.venv/bin/python scripts/publish/upload_youtube.py --auth-and-lock",
+            f"  {lock_cmd}",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -111,8 +120,8 @@ def check_channel_lock(youtube, lock_channel: bool = False) -> tuple[str, str]:
             f"[誤爆防止停止] 認証チャンネル ({ch_title} / {ch_id}) が、"
             f"ロック済みチャンネル ({cfg.get('allowed_channel_title')} / {allowed}) と一致しません！\n"
             "対処法:\n"
-            "  - 別アカウントで認証してしまった場合: `config/token.json` を削除し、正しいアカウントで再認証してください。\n"
-            "  - 投稿先チャンネルを変更したい場合: 意図したチャンネルであることを確認のうえ `--auth-and-lock` を再実行してください。",
+            f"  - 別アカウントで認証してしまった場合: `{effective_token}` を削除し、正しいアカウントで再認証してください。\n"
+            f"  - 投稿先チャンネルを変更したい場合: 意図したチャンネルであることを確認のうえ `{lock_cmd}` を再実行してください。",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -426,7 +435,7 @@ def main():
     if args.auth_and_lock:
         youtube = get_authenticated_service(args.client_secret, args.token)
         os.chmod(args.token, 0o600)
-        check_channel_lock(youtube, lock_channel=True)
+        check_channel_lock(youtube, lock_channel=True, token_path=args.token)
         return
 
     if not args.video.exists():
@@ -499,7 +508,7 @@ def main():
         sys.exit(1)
 
     os.chmod(args.token, 0o600)
-    _, ch_title = check_channel_lock(youtube, lock_channel=False)
+    _, ch_title = check_channel_lock(youtube, lock_channel=False, token_path=args.token)
     try:
         video_id = upload_video(youtube, args.video, meta, args.thumbnail if args.thumbnail.exists() else None)
     except HttpError as e:
