@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import stat
 import sys
 from pathlib import Path
@@ -59,7 +60,12 @@ CONFIG_PATH = CONFIG_DIR / "upload_config.json"
 CHANNELS_PATH = CONFIG_DIR / "channels.yaml"
 
 
-def check_channel_lock(youtube, lock_channel: bool = False) -> tuple[str, str]:
+def check_channel_lock(
+    youtube,
+    lock_channel: bool = False,
+    *,
+    token_path: Path | None = None,
+) -> tuple[str, str]:
     resp = youtube.channels().list(part="snippet", mine=True).execute()
     items = resp.get("items") or []
     if not items:
@@ -84,16 +90,42 @@ def check_channel_lock(youtube, lock_channel: bool = False) -> tuple[str, str]:
         print(f"投稿先チャンネルをロックしました: {ch_title} ({ch_id})")
         return ch_id, ch_title
 
-    if CONFIG_PATH.exists():
-        cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        allowed = cfg.get("allowed_channel_id")
-        if allowed and allowed != ch_id:
-            print(
-                f"[誤爆防止停止] 認証チャンネル ({ch_title} / {ch_id}) が、"
-                f"ロック済みチャンネル ({cfg.get('allowed_channel_title')} / {allowed}) と一致しません！",
-                file=sys.stderr,
-            )
-            sys.exit(1)
+    effective_token = token_path or (CONFIG_DIR / "token.json")
+    token_arg = f" --token {shlex.quote(str(effective_token))}" if token_path is not None else ""
+    lock_cmd = f"./.venv/bin/python scripts/publish/upload_youtube.py --auth-and-lock{token_arg}"
+
+    if not CONFIG_PATH.exists():
+        print(
+            f"[誤爆防止停止] 投稿先チャンネルが未ロックです（{CONFIG_PATH} が存在しません）。\n"
+            "誤チャンネルへのアップロードを防ぐため処理を中止しました。\n"
+            "対処法: 初回は以下のコマンドで投稿先チャンネルをロックしてから再実行してください:\n"
+            f"  {lock_cmd}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    allowed = str(cfg.get("allowed_channel_id") or "").strip()
+    if not allowed:
+        print(
+            f"[誤爆防止停止] 投稿先チャンネルID（allowed_channel_id）が未設定です（{CONFIG_PATH}）。\n"
+            "誤チャンネルへのアップロードを防ぐため処理を中止しました。\n"
+            "対処法: 以下のコマンドで投稿先チャンネルをロックしてから再実行してください:\n"
+            f"  {lock_cmd}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if allowed != ch_id:
+        print(
+            f"[誤爆防止停止] 認証チャンネル ({ch_title} / {ch_id}) が、"
+            f"ロック済みチャンネル ({cfg.get('allowed_channel_title')} / {allowed}) と一致しません！\n"
+            "対処法:\n"
+            f"  - 別アカウントで認証してしまった場合: `{effective_token}` を削除し、正しいアカウントで再認証してください。\n"
+            f"  - 投稿先チャンネルを変更したい場合: 意図したチャンネルであることを確認のうえ `{lock_cmd}` を再実行してください。",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     print(f"認証チャンネル確認OK: {ch_title} ({ch_id})")
     return ch_id, ch_title
@@ -404,7 +436,7 @@ def main():
     if args.auth_and_lock:
         youtube = get_authenticated_service(args.client_secret, args.token)
         os.chmod(args.token, 0o600)
-        check_channel_lock(youtube, lock_channel=True)
+        check_channel_lock(youtube, lock_channel=True, token_path=args.token)
         return
 
     if not args.video.exists():
@@ -435,7 +467,18 @@ def main():
         print("=== DRY RUN ===")
         print(f"Video     : {args.video} ({args.video.stat().st_size / (1024*1024):.2f} MB)")
         print(f"Thumbnail : {args.thumbnail if args.thumbnail.exists() else '(なし)'}")
+        lock_status = "未設定（実アップロード前に --auth-and-lock が必要）"
+        if CONFIG_PATH.exists():
+            try:
+                lock_cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                allowed_id = str(lock_cfg.get("allowed_channel_id") or "").strip()
+                if allowed_id:
+                    allowed_title = lock_cfg.get("allowed_channel_title") or ""
+                    lock_status = f"OK ({allowed_title} / {allowed_id})" if allowed_title else f"OK ({allowed_id})"
+            except Exception:
+                lock_status = f"読込エラー ({CONFIG_PATH})"
         print(f"Secret    : {'OK' if args.client_secret.exists() else '未配置 (' + str(args.client_secret) + ')'}")
+        print(f"Lock      : {lock_status}")
         print(f"Notify    : {'OFF (--no-notify)' if args.no_notify else ('設定あり' if notify_url else '未設定')}")
         print(f"Alert     : {'OFF (--no-notify)' if args.no_notify else ('設定あり' if alert_url else '未設定')}")
         print(f"Cleanup   : {'ON (--cleanup)' if args.cleanup else 'OFF'}")
@@ -466,7 +509,7 @@ def main():
         sys.exit(1)
 
     os.chmod(args.token, 0o600)
-    _, ch_title = check_channel_lock(youtube, lock_channel=False)
+    _, ch_title = check_channel_lock(youtube, lock_channel=False, token_path=args.token)
     try:
         video_id = upload_video(youtube, args.video, meta, args.thumbnail if args.thumbnail.exists() else None)
     except HttpError as e:

@@ -12,7 +12,7 @@
    - メンバーシップ限定・歌枠（楽曲権利あり）・切り抜き禁止指定枠は対象外とします。
    - 終了済みイベント告知などの日時依存 PR シーンは切り抜きません（[analyze_highlights.py](scripts/production/analyze_highlights.py) は最新配信アーカイブを優先し、過去配信内の告知ワードを自動警告・スコア減点して、雑談・リアクション等のタイムレスな名場面を優先します）。
 3. **誤爆防止チャンネルロック**
-   - [upload_youtube.py](scripts/publish/upload_youtube.py) は初回 `--auth-and-lock` で取得した投稿専用チャンネルIDを `config/upload_config.json` に保存し、アップロード時に認証先チャンネルIDが一致しない場合は即時停止します。
+   - [upload_youtube.py](scripts/publish/upload_youtube.py) は初回 `--auth-and-lock` で取得した投稿専用チャンネルIDを `config/upload_config.json` に保存し、未ロック状態または認証先チャンネルID不一致の場合は即時停止します。
    - アップロードはデフォルトで `private`（非公開）とし、YouTube Studio での確認後に公開します。
 
 ---
