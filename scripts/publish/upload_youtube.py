@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import stat
 import sys
 from pathlib import Path
@@ -90,7 +91,7 @@ def check_channel_lock(
         return ch_id, ch_title
 
     effective_token = token_path or (CONFIG_DIR / "token.json")
-    token_arg = f" --token {effective_token}" if token_path is not None else ""
+    token_arg = f" --token {shlex.quote(str(effective_token))}" if token_path is not None else ""
     lock_cmd = f"./.venv/bin/python scripts/publish/upload_youtube.py --auth-and-lock{token_arg}"
 
     if not CONFIG_PATH.exists():
