@@ -24,7 +24,7 @@
 | 外部への薄い呼び出し（Discord 通知等） | Supabase Edge Functions |
 | 重い処理 | DB の `jobs` テーブルを介した Python ワーカー（当面ローカル実行） |
 | 定期発掘（Stage 1） | GitHub Actions から DB へ直接 upsert（`service_role` キーは Actions シークレット） |
-| バックアップ | `pg_dump` を Google Drive へ世代保管 |
+| バックアップ | `pg_dump`（DB）と、Storage の証跡オブジェクトを別途、Google Drive へ世代保管 |
 | FastAPI | 当面採用しない（必要になった時点で API 層として追加） |
 
 ## 却下した案
@@ -49,7 +49,7 @@
 
 - **RLS が唯一の防御**: 全テーブルで RLS を有効化し、「未認証では読み書き不可」をテストで担保する。
 - **無料プロジェクトの休止**: 7 日間アクセスなしで休止。毎日の Actions 実行がアクセスとなる。
-- **自動バックアップなし（無料枠）**: `pg_dump` を Drive へ置く。
+- **自動バックアップなし（無料枠）**: `pg_dump` を Drive へ置く。`pg_dump` には Storage のオブジェクト本体が含まれないため、許諾証跡のファイルは Storage API で別途 Drive へ複製する。復元は「DB を戻す → 証跡を Storage へ戻す → DB 記録の SHA-256 と照合」の手順とし、手順書を整備する。
 - **機微データの外部保管**: 許諾証跡は private バケット、必要なら暗号化。
 - **`service_role` キーの管理**: Actions シークレットとローカル環境変数に限定し、UI には載せない。
 - 無料枠・料金は変更され得るため、採用時に公式の料金ページで再確認する。
