@@ -139,8 +139,8 @@ def test_stat_file_not_found_is_skipped(tmp_path: Path, monkeypatch) -> None:
     vanishing_name = vanishing.name
 
     def flaky_stat(self: Path, *args, **kwargs):
-        if self.name == vanishing_name:
-            raise FileNotFoundError(self)
+        if self.name == vanishing_name and kwargs.get("follow_symlinks", True):
+            raise FileNotFoundError(2, "No such file or directory", str(self))
         return orig_stat(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "stat", flaky_stat)
