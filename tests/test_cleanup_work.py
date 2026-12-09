@@ -136,9 +136,10 @@ def test_stat_file_not_found_is_skipped(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(cleanup_work, "DEFAULT_TARGET_DIR", clips_dir.resolve())
 
     orig_stat = Path.stat
+    vanishing_name = vanishing.name
 
     def flaky_stat(self: Path, *args, **kwargs):
-        if self.resolve() == vanishing.resolve():
+        if self.name == vanishing_name:
             raise FileNotFoundError(self)
         return orig_stat(self, *args, **kwargs)
 
