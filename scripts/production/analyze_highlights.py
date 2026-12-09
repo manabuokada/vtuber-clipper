@@ -29,6 +29,7 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 from scripts.common.runtime import resolve_ytdlp_executable  # noqa: E402
+from scripts.common.settings import load_settings, resolve_data_paths  # noqa: E402
 
 CHANNELS_PATH = BASE_DIR / "config" / "channels.yaml"
 WORK_DIR = BASE_DIR / "work" / "clips"
@@ -345,9 +346,21 @@ def main():
     parser.add_argument("--video-url", help="特定の動画URLを直接解析（--channel と併用推奨）")
     parser.add_argument("--use-guideline-source", action="store_true", help="最新配信ではなく guideline_source の動画を解析")
     parser.add_argument("--stale-days", type=int, default=14, help="過去告知PR警告を有効にする経過日数（既定: 14）")
+    parser.add_argument("--settings", help="設定 YAML ファイルパス（省略時は config/settings.yaml）")
+    parser.add_argument("--data-dir", help="データディレクトリ（channels.yaml の格納先。settings.yaml より優先）")
+    parser.add_argument("--channels", help="channels.yaml の明示パス（最優先）")
     args = parser.parse_args()
 
-    data = yaml.safe_load(CHANNELS_PATH.read_text(encoding="utf-8"))
+    settings = load_settings(Path(args.settings) if args.settings else None)
+    paths = resolve_data_paths(
+        settings,
+        data_dir=args.data_dir,
+        channels_path=args.channels,
+        default_channels_path=CHANNELS_PATH,
+    )
+    channels_path = paths["channels_path"]
+
+    data = yaml.safe_load(channels_path.read_text(encoding="utf-8")) or {}
     approved = [c for c in data.get("channels", []) if c.get("status") == "approved"]
 
     if args.channel:

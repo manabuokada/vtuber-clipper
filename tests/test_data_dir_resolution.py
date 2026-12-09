@@ -12,6 +12,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from scripts.common.settings import BASE_DIR, resolve_data_dir, resolve_data_paths  # noqa: E402
 from scripts.discovery import capture_evidence, check_clip_saturation, enrich_candidates, manage_channels  # noqa: E402
+from scripts.production import analyze_highlights  # noqa: E402
 
 
 def test_resolve_data_dir_priority_and_warning(tmp_path: Path, capsys) -> None:
@@ -263,3 +264,91 @@ def test_manage_channels_approve_rejects_same_file_for_both_stores(tmp_path: Pat
         manage_channels.cmd_approve("@test_vt", channels_path=same_file, candidates_path=same_file)
     assert exc.value.code == 1
     assert "同一ファイルは指定できません" in capsys.readouterr().err
+
+
+def test_analyze_highlights_cli_resolves_channels_path(tmp_path: Path, monkeypatch, capsys) -> None:
+    """analyze_highlights.py が --channels > --data-dir > settings.yaml の優先順位で channels.yaml を解決することを確認する。"""
+    hub_dir = tmp_path / "hub"
+    cli_dir = tmp_path / "cli_hub"
+    hub_dir.mkdir()
+    cli_dir.mkdir()
+
+    def _write_channels(path: Path, ch_id: str, name: str, handle: str) -> None:
+        path.write_text(
+            yaml.safe_dump(
+                {
+                    "version": 1,
+                    "channels": [
+                        {
+                            "id": ch_id,
+                            "name": name,
+                            "handle": handle,
+                            "status": "approved",
+                        }
+                    ],
+                },
+                allow_unicode=True,
+            ),
+            encoding="utf-8",
+        )
+
+    _write_channels(hub_dir / "channels.yaml", "UCsettings", "設定ハブCh", "@settings_ch")
+    _write_channels(cli_dir / "channels.yaml", "UCclidir", "CLIハブCh", "@cli_ch")
+    explicit_ch = tmp_path / "explicit_channels.yaml"
+    _write_channels(explicit_ch, "UCexplicit", "明示Ch", "@explicit_ch")
+
+    settings_path = tmp_path / "settings.yaml"
+    settings_path.write_text(f"version: 1\npaths:\n  data_dir: {hub_dir}\n", encoding="utf-8")
+
+    seen: list[str] = []
+
+    def fake_process_channel(ch, **kwargs):
+        seen.append(ch["id"])
+        return {
+            "handle": ch["handle"],
+            "name": ch["name"],
+            "video_id": "dummyVid001",
+            "video_url": "https://www.youtube.com/watch?v=dummyVid001",
+            "age_days": 1,
+            "upload_date": "20261208",
+            "output_dir": "work/clips/dummy",
+            "has_vtt": False,
+            "has_chat": False,
+            "peaks": [],
+        }
+
+    monkeypatch.setattr(analyze_highlights, "process_channel", fake_process_channel)
+
+    # 1. settings.yaml の paths.data_dir 経由
+    monkeypatch.setattr(sys, "argv", ["analyze_highlights.py", "--settings", str(settings_path)])
+    analyze_highlights.main()
+    assert seen == ["UCsettings"]
+    assert capsys.readouterr().err == ""
+
+    # 2. --data-dir が settings.yaml より優先
+    seen.clear()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["analyze_highlights.py", "--settings", str(settings_path), "--data-dir", str(cli_dir)],
+    )
+    analyze_highlights.main()
+    assert seen == ["UCclidir"]
+
+    # 3. --channels が最優先
+    seen.clear()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "analyze_highlights.py",
+            "--settings",
+            str(settings_path),
+            "--data-dir",
+            str(cli_dir),
+            "--channels",
+            str(explicit_ch),
+        ],
+    )
+    analyze_highlights.main()
+    assert seen == ["UCexplicit"]
