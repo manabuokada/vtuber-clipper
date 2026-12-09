@@ -178,3 +178,25 @@ def test_cli_dry_run_and_apply_with_yes(tmp_path: Path, monkeypatch, capsys) -> 
     cleanup_work.main()
     assert not target_file.exists()
     assert "削除完了: 1 件" in capsys.readouterr().out
+
+
+def test_delete_candidates_skips_modified_file(tmp_path: Path, monkeypatch) -> None:
+    """収集後に更新（mtime または size 変化）されたファイルは delete_candidates() でスキップされることを確認する。"""
+    clips_dir = tmp_path / "work" / "clips"
+    now = 1_700_000_000.0
+    target_file = _touch_with_mtime(clips_dir / "part_01.mp4", b"old", now - 3600.0)
+
+    monkeypatch.setattr(cleanup_work, "PROTECTED_DIRS", ())
+    monkeypatch.setattr(cleanup_work, "DEFAULT_TARGET_DIR", clips_dir.resolve())
+
+    cands = cleanup_work.collect_candidates(clips_dir, now=now)
+    assert len(cands) == 1
+
+    # 確認待機中に別プロセスがファイルを再生成・上書きした状況を模擬
+    _touch_with_mtime(target_file, b"new-content", now - 5.0)
+
+    deleted, freed, errors = cleanup_work.delete_candidates(cands)
+    assert deleted == 0
+    assert freed == 0
+    assert errors == []
+    assert target_file.exists()

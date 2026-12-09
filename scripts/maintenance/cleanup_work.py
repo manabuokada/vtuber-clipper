@@ -53,6 +53,7 @@ class CleanupCandidate:
     path: Path
     size_bytes: int
     age_days: float
+    mtime: float = 0.0
 
 
 def format_size(num_bytes: int) -> str:
@@ -160,6 +161,7 @@ def collect_candidates(
                 path=path,
                 size_bytes=stat.st_size,
                 age_days=age_days,
+                mtime=stat.st_mtime,
             )
         )
 
@@ -173,9 +175,14 @@ def delete_candidates(candidates: list[CleanupCandidate]) -> tuple[int, int, lis
 
     for item in candidates:
         try:
+            current = item.path.stat()
+            if item.mtime > 0 and (current.st_mtime != item.mtime or current.st_size != item.size_bytes):
+                continue
             item.path.unlink()
             deleted_count += 1
             freed_bytes += item.size_bytes
+        except FileNotFoundError:
+            continue
         except OSError as e:
             errors.append((item.path, str(e)))
 

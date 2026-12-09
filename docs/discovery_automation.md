@@ -76,5 +76,5 @@
 0 8 * * 0 cd /path/to/vtuber_clipper && ./.venv/bin/python scripts/maintenance/check_updates.py && ./.venv/bin/python scripts/publish/notify_alert.py --heartbeat
 
 # 毎日 04:00 JST: 古いローカル作業ファイルの掃除（必要に応じて）
-0 4 * * * cd /path/to/vtuber_clipper && ./.venv/bin/python scripts/maintenance/cleanup_work.py --older-than 7 --apply
+0 4 * * * cd /path/to/vtuber_clipper && ./.venv/bin/python scripts/maintenance/cleanup_work.py --older-than 7 --apply --yes
 ```
