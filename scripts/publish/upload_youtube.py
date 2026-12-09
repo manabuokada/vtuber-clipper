@@ -17,7 +17,9 @@ YouTube Data API v3 を使って切り抜き動画をアップロードするス
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import json
 import os
@@ -263,15 +265,44 @@ def build_idempotency_key(
     return f"{digest}:{ch}" if ch else digest
 
 
+def get_upload_lock_path(video_path: Path) -> Path:
+    """同一動画の同時アップロードを防ぐロックファイルパスを返す。"""
+    return video_path.parent / f"{video_path.name}.upload.lock"
+
+
+@contextmanager
+def upload_file_lock(video_path: Path):
+    """同一動画に対するプロセス間排他ロックを取得する。"""
+    lock_path = get_upload_lock_path(video_path)
+    lock_file = lock_path.open("a+", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as e:
+            raise RuntimeError(
+                f"同一動画のアップロードが別プロセスで実行中です: {video_path.name} ({lock_path.name})"
+            ) from e
+        yield
+    finally:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_file.close()
+
+
 def read_upload_marker(marker_path: Path) -> dict | None:
-    """アップロード済みマーカーを読み込む。有効な video_id がある場合のみ dict を返す。"""
+    """アップロードマーカーを読み込む。completed（video_id あり）または pending を返す。"""
     if not marker_path.exists():
         return None
     try:
         data = json.loads(marker_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
-    if isinstance(data, dict) and isinstance(data.get("video_id"), str) and data["video_id"].strip():
+    if not isinstance(data, dict):
+        return None
+    if isinstance(data.get("video_id"), str) and data["video_id"].strip():
+        return data
+    if data.get("status") == "pending":
         return data
     return None
 
@@ -285,9 +316,11 @@ def write_upload_marker(
     video_path: Path,
     title: str,
     privacy: str,
+    status: str = "completed",
 ) -> bool:
-    """アップロード完了マーカーを保存する。成功時 True、失敗時 False。"""
+    """アップロードマーカー（pending / completed）を保存する。成功時 True、失敗時 False。"""
     payload = {
+        "status": status,
         "video_id": video_id,
         "idempotency_key": idempotency_key,
         "channel_id": channel_id or "",
@@ -635,43 +668,92 @@ def main():
     os.chmod(args.token, 0o600)
     ch_id, ch_title = check_channel_lock(youtube, lock_channel=False, token_path=args.token)
     marker_path = get_upload_marker_path(args.video)
-    existing_marker = read_upload_marker(marker_path)
-    if existing_marker and not args.force:
-        print(
-            f"[スキップ] アップロード済みマーカーが存在するため再アップロードを中止しました: "
-            f"Video ID={existing_marker['video_id']} ({marker_path.name})\n"
-            "  再アップロードする場合は --force を指定してください。"
-        )
-        return
-
     idempotency_key = build_idempotency_key(
         args.video,
         channel_id=ch_id,
         explicit_key=meta.get("idempotency_key"),
     )
+
     try:
-        video_id = upload_video(
-            youtube,
-            args.video,
-            meta,
-            args.thumbnail if args.thumbnail.exists() else None,
-            marker_path=marker_path,
-            idempotency_key=idempotency_key,
-            channel_id=ch_id,
-        )
-    except Exception as e:
-        err_kind = "YouTube API エラー" if isinstance(e, HttpError) else "アップロードエラー"
-        print(f"[{err_kind}] {e}", file=sys.stderr)
-        if not args.no_notify and alert_url:
-            send_alert(
-                alert_url,
-                title=f"YouTube {err_kind}",
-                message=f"動画アップロードに失敗しました ({meta.get('title', '')}): {e}",
-                severity="error",
-                action_hint="ネットワーク状態・クォータ超過・認証権限・メタデータ上限を確認してください（docs/incident_runbook.md 参照）。",
-                source="upload_youtube.py",
-            )
+        lock_ctx = upload_file_lock(args.video)
+    except OSError as e:
+        print(f"[エラー] アップロード用ロックファイルを開けません: {e}", file=sys.stderr)
         sys.exit(1)
+
+    try:
+        with lock_ctx:
+            existing_marker = read_upload_marker(marker_path)
+            if existing_marker and not args.force:
+                if existing_marker.get("status") == "pending" and not existing_marker.get("video_id"):
+                    print(
+                        f"[エラー] 未完了のアップロードマーカーが存在するため自動再送を中止しました ({marker_path.name})。\n"
+                        "  YouTube Studio で重複がないか確認のうえ、再実行する場合は --force を指定してください。",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                print(
+                    f"[スキップ] アップロード済みマーカーが存在するため再アップロードを中止しました: "
+                    f"Video ID={existing_marker['video_id']} ({marker_path.name})\n"
+                    "  再アップロードする場合は --force を指定してください。"
+                )
+                return
+
+            # 送信前に保留（pending）状態を永続記録し、書き込み不可時の重複リスクを防止
+            if not write_upload_marker(
+                marker_path,
+                video_id="",
+                idempotency_key=idempotency_key,
+                channel_id=ch_id,
+                video_path=args.video,
+                title=meta["title"],
+                privacy=meta.get("privacyStatus", "private"),
+                status="pending",
+            ):
+                print(
+                    f"[エラー] 送信前の保留マーカーを保存できないためアップロードを中止しました: {marker_path}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+
+            try:
+                video_id = upload_video(
+                    youtube,
+                    args.video,
+                    meta,
+                    args.thumbnail if args.thumbnail.exists() else None,
+                    marker_path=marker_path,
+                    idempotency_key=idempotency_key,
+                    channel_id=ch_id,
+                )
+            except Exception as e:
+                err_kind = "YouTube API エラー" if isinstance(e, HttpError) else "アップロードエラー"
+                print(f"[{err_kind}] {e}", file=sys.stderr)
+                if not args.no_notify and alert_url:
+                    send_alert(
+                        alert_url,
+                        title=f"YouTube {err_kind}",
+                        message=f"動画アップロードに失敗しました ({meta.get('title', '')}): {e}",
+                        severity="error",
+                        action_hint="ネットワーク状態・クォータ超過・認証権限・メタデータ上限を確認してください（docs/incident_runbook.md 参照）。",
+                        source="upload_youtube.py",
+                    )
+                sys.exit(1)
+    except RuntimeError as e:
+        print(f"[エラー] {e}", file=sys.stderr)
+        sys.exit(1)
+
+    saved_marker = read_upload_marker(marker_path)
+    marker_verified = bool(
+        saved_marker
+        and saved_marker.get("video_id") == video_id
+        and saved_marker.get("idempotency_key") == idempotency_key
+    )
+    if not marker_verified:
+        print(
+            f"[エラー] 動画はアップロード済み（Video ID={video_id}）ですが、完了マーカーの保存検証に失敗しました。"
+            "重複防止のため自動再送は停止されます。YouTube Studio を確認してください。",
+            file=sys.stderr,
+        )
 
     if not args.no_notify and notify_url:
         send_webhook_notification(
@@ -683,13 +765,16 @@ def main():
         )
 
     if args.cleanup:
-        if read_upload_marker(marker_path):
+        if marker_verified:
             cleanup_uploaded_video(args.video)
         else:
             print(
-                f"[警告] アップロード済みマーカーが未保存のため --cleanup をスキップしました: {args.video.name}",
+                f"[警告] アップロード済みマーカーの検証に失敗したため --cleanup をスキップしました: {args.video.name}",
                 file=sys.stderr,
             )
+
+    if not marker_verified:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

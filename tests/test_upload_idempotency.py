@@ -125,6 +125,7 @@ def test_main_skips_when_marker_exists_and_alerts_on_connection_error(
     upload_calls: list[int] = []
     alerts: list[str] = []
 
+    monkeypatch.setattr(upload_youtube, "CONFIG_PATH", tmp_path / "upload_config.json")
     monkeypatch.setattr(upload_youtube, "get_authenticated_service", lambda *a, **kw: object())
     monkeypatch.setattr(upload_youtube, "check_channel_lock", lambda *a, **kw: ("UCdest", "DestCh"))
     monkeypatch.setattr(upload_youtube, "send_alert", lambda url, **kw: alerts.append(kw["title"]))
@@ -223,6 +224,7 @@ def test_cleanup_skipped_when_marker_missing(tmp_path: Path, monkeypatch, capsys
     channels_path = tmp_path / "channels.yaml"
     channels_path.write_text("version: 1\nchannels: []\n", encoding="utf-8")
 
+    monkeypatch.setattr(upload_youtube, "CONFIG_PATH", tmp_path / "upload_config.json")
     monkeypatch.setattr(upload_youtube, "get_authenticated_service", lambda *a, **kw: object())
     monkeypatch.setattr(upload_youtube, "check_channel_lock", lambda *a, **kw: ("UCdest", "DestCh"))
     # マーカーを書かずに video_id だけ返す（マーカー保存失敗を模擬）
@@ -246,6 +248,10 @@ def test_cleanup_skipped_when_marker_missing(tmp_path: Path, monkeypatch, capsys
             "--cleanup",
         ],
     )
-    upload_youtube.main()
+    with pytest.raises(SystemExit) as exc:
+        upload_youtube.main()
+    assert exc.value.code == 1
     assert video_path.exists()
-    assert "--cleanup をスキップ" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "--cleanup をスキップ" in err
+    assert "完了マーカーの保存検証に失敗" in err
