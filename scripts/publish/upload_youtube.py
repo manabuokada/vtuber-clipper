@@ -682,6 +682,10 @@ def main():
 
     try:
         with lock_ctx:
+            if not args.video.exists():
+                print(f"[エラー] 動画ファイルが見つかりません: {args.video}", file=sys.stderr)
+                sys.exit(1)
+
             existing_marker = read_upload_marker(marker_path)
             if existing_marker and not args.force:
                 if existing_marker.get("status") == "pending" and not existing_marker.get("video_id"):
@@ -734,26 +738,35 @@ def main():
                         title=f"YouTube {err_kind}",
                         message=f"動画アップロードに失敗しました ({meta.get('title', '')}): {e}",
                         severity="error",
-                        action_hint="ネットワーク状態・クォータ超過・認証権限・メタデータ上限を確認してください（docs/incident_runbook.md 参照）。",
+                        action_hint="YouTube Studio で未投稿を確認した場合のみ --force で再実行してください（docs/incident_runbook.md 参照）。",
                         source="upload_youtube.py",
                     )
                 sys.exit(1)
+
+            saved_marker = read_upload_marker(marker_path)
+            marker_verified = bool(
+                saved_marker
+                and saved_marker.get("video_id") == video_id
+                and saved_marker.get("idempotency_key") == idempotency_key
+            )
+            if not marker_verified:
+                print(
+                    f"[エラー] 動画はアップロード済み（Video ID={video_id}）ですが、完了マーカーの保存検証に失敗しました。"
+                    "重複防止のため自動再送は停止されます。YouTube Studio を確認してください。",
+                    file=sys.stderr,
+                )
+
+            if args.cleanup:
+                if marker_verified:
+                    cleanup_uploaded_video(args.video)
+                else:
+                    print(
+                        f"[警告] アップロード済みマーカーの検証に失敗したため --cleanup をスキップしました: {args.video.name}",
+                        file=sys.stderr,
+                    )
     except RuntimeError as e:
         print(f"[エラー] {e}", file=sys.stderr)
         sys.exit(1)
-
-    saved_marker = read_upload_marker(marker_path)
-    marker_verified = bool(
-        saved_marker
-        and saved_marker.get("video_id") == video_id
-        and saved_marker.get("idempotency_key") == idempotency_key
-    )
-    if not marker_verified:
-        print(
-            f"[エラー] 動画はアップロード済み（Video ID={video_id}）ですが、完了マーカーの保存検証に失敗しました。"
-            "重複防止のため自動再送は停止されます。YouTube Studio を確認してください。",
-            file=sys.stderr,
-        )
 
     if not args.no_notify and notify_url:
         send_webhook_notification(
@@ -763,15 +776,6 @@ def main():
             video_id=video_id,
             privacy=meta.get("privacyStatus", "private"),
         )
-
-    if args.cleanup:
-        if marker_verified:
-            cleanup_uploaded_video(args.video)
-        else:
-            print(
-                f"[警告] アップロード済みマーカーの検証に失敗したため --cleanup をスキップしました: {args.video.name}",
-                file=sys.stderr,
-            )
 
     if not marker_verified:
         sys.exit(1)
