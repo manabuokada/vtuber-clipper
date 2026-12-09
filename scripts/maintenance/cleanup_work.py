@@ -30,6 +30,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_TARGET_DIR = ROOT / "work" / "clips"
+DEFAULT_MIN_AGE_SECONDS = 60.0
 
 PROTECTED_DIRS = (
     (ROOT / "work" / "evidence").resolve(),
@@ -71,6 +72,7 @@ def is_within(path: Path, parent: Path) -> bool:
 
 
 def is_protected_path(path: Path) -> bool:
+    """指定パスが保護ディレクトリ配下（または一致）であるか判定する。"""
     resolved = path.resolve()
     for pdir in PROTECTED_DIRS:
         if is_within(resolved, pdir):
@@ -78,8 +80,29 @@ def is_protected_path(path: Path) -> bool:
     return False
 
 
-def matches_cleanup_target(path: Path, intermediates_only: bool = False) -> bool:
-    patterns = INTERMEDIATE_PATTERNS if intermediates_only else FULL_PATTERNS
+def overlaps_protected_dir(path: Path) -> bool:
+    """指定パスが保護ディレクトリの内側、または保護ディレクトリを内包するか判定する。"""
+    resolved = path.resolve()
+    for pdir in PROTECTED_DIRS:
+        if is_within(resolved, pdir) or is_within(pdir, resolved):
+            return True
+    return False
+
+
+def matches_cleanup_target(
+    path: Path,
+    *,
+    include_sources: bool = False,
+    intermediates_only: bool | None = None,
+) -> bool:
+    """ファイル名がクリーンアップ対象ホワイトリストに一致するか判定する。"""
+    if intermediates_only is True:
+        use_full = False
+    elif intermediates_only is False:
+        use_full = True
+    else:
+        use_full = include_sources
+    patterns = FULL_PATTERNS if use_full else INTERMEDIATE_PATTERNS
     name = path.name
     return any(fnmatch.fnmatch(name, pat) for pat in patterns)
 
@@ -88,12 +111,19 @@ def collect_candidates(
     target_dir: Path,
     *,
     older_than_days: float | None = None,
-    intermediates_only: bool = False,
+    include_sources: bool = False,
+    intermediates_only: bool | None = None,
+    allow_outside: bool = False,
+    min_age_seconds: float = DEFAULT_MIN_AGE_SECONDS,
     now: float | None = None,
 ) -> list[CleanupCandidate]:
     target_resolved = target_dir.resolve()
-    if is_protected_path(target_resolved):
-        raise ValueError(f"保護対象ディレクトリはクリーンアップできません: {target_dir}")
+    if overlaps_protected_dir(target_resolved):
+        raise ValueError(f"保護対象ディレクトリ（またはそれを内包するパス）はクリーンアップできません: {target_dir}")
+    if not allow_outside and not is_within(target_resolved, DEFAULT_TARGET_DIR):
+        raise ValueError(
+            f"既定ディレクトリ（{DEFAULT_TARGET_DIR}）配下以外は --allow-outside が必要です: {target_dir}"
+        )
     if not target_resolved.exists():
         return []
 
@@ -105,11 +135,23 @@ def collect_candidates(
             continue
         if is_protected_path(path):
             continue
-        if not matches_cleanup_target(path, intermediates_only=intermediates_only):
+        if not matches_cleanup_target(
+            path,
+            include_sources=include_sources,
+            intermediates_only=intermediates_only,
+        ):
             continue
 
-        stat = path.stat()
-        age_days = max(0.0, (ref_time - stat.st_mtime) / 86400.0)
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            continue
+
+        age_seconds = max(0.0, ref_time - stat.st_mtime)
+        if min_age_seconds > 0 and age_seconds < min_age_seconds:
+            continue
+
+        age_days = age_seconds / 86400.0
         if older_than_days is not None and age_days < older_than_days:
             continue
 
@@ -175,12 +217,41 @@ def main() -> None:
     parser.add_argument(
         "--intermediates-only",
         action="store_true",
-        help="中間ファイル・確認用画像（part_*.mp4 / joined_xfade.mp4 / verify_*.jpg / layout_probe.jpg）のみ対象にする",
+        help="中間ファイル・確認用画像のみ対象にする（既定動作・後方互換オプション）",
+    )
+    parser.add_argument(
+        "--include-sources",
+        action="store_true",
+        help="素材・成果物（raw_clip.mp4 / edited_shorts.mp4 等の全 *.mp4）も削除対象に含める",
+    )
+    parser.add_argument(
+        "--allow-outside",
+        action="store_true",
+        help="既定ディレクトリ（work/clips）外を --target に指定することを許可する",
+    )
+    parser.add_argument(
+        "--min-age-seconds",
+        type=float,
+        default=DEFAULT_MIN_AGE_SECONDS,
+        metavar="SEC",
+        help=f"直近更新ファイルの保護秒数（既定: {int(DEFAULT_MIN_AGE_SECONDS)} 秒、0 で無効）",
+    )
+    parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="--apply 時の確認プロンプトをスキップする",
     )
     args = parser.parse_args()
 
     if args.older_than is not None and args.older_than < 0:
         print("[エラー] --older-than には 0 以上の数値を指定してください。", file=sys.stderr)
+        sys.exit(1)
+    if args.min_age_seconds < 0:
+        print("[エラー] --min-age-seconds には 0 以上の数値を指定してください。", file=sys.stderr)
+        sys.exit(1)
+    if args.intermediates_only and args.include_sources:
+        print("[エラー] --intermediates-only と --include-sources は同時に指定できません。", file=sys.stderr)
         sys.exit(1)
 
     target_dir = args.target if args.target.is_absolute() else (ROOT / args.target)
@@ -188,14 +259,16 @@ def main() -> None:
         candidates = collect_candidates(
             target_dir,
             older_than_days=args.older_than,
-            intermediates_only=args.intermediates_only,
+            include_sources=args.include_sources,
+            allow_outside=args.allow_outside,
+            min_age_seconds=args.min_age_seconds,
         )
     except ValueError as e:
         print(f"[エラー] {e}", file=sys.stderr)
         sys.exit(1)
 
     mode_label = "APPLY (削除実行)" if args.apply else "DRY RUN (削除しません)"
-    scope_label = "中間ファイル・確認画像のみ" if args.intermediates_only else "全動画・中間ファイル・確認画像"
+    scope_label = "全動画・中間ファイル・確認画像 (--include-sources)" if args.include_sources else "中間ファイル・確認画像のみ (既定)"
     age_label = f"{args.older_than:g}日以上前" if args.older_than is not None else "経過日数指定なし"
     print(f"=== cleanup_work [{mode_label}] ===")
     print(f"対象ディレクトリ: {display_path(target_dir, target_dir)}")
@@ -216,6 +289,18 @@ def main() -> None:
     if not args.apply:
         print("※ dry-run のため削除していません。実行するには --apply を付けてください。")
         return
+
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print(
+                "[エラー] 非対話環境で --apply を実行するには --yes (-y) を指定してください。",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        answer = input(f"\n上記 {len(candidates)} 件（{format_size(total_bytes)}）を削除しますか？ [y/N]: ").strip().lower()
+        if answer not in ("y", "yes"):
+            print("キャンセルしました。")
+            return
 
     deleted_count, freed_bytes, errors = delete_candidates(candidates)
     print(f"削除完了: {deleted_count} 件 / 解放容量 {format_size(freed_bytes)}")
