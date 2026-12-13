@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import tomllib
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
+SUPABASE_CONFIG_TOML = ROOT_DIR / "supabase" / "config.toml"
 MIGRATIONS_DIR = ROOT_DIR / "supabase" / "migrations"
 
 MIGRATION_FILENAME_RE = re.compile(r"^(\d{4})_[a-z0-9_]+\.sql$")
@@ -112,3 +114,10 @@ def test_initial_schema_key_constraints_and_evidence_append_only() -> None:
         assert f"'{job_type}'" in combined_sql
     assert "lease_token UUID" in combined_sql
     assert "lease_expires_at TIMESTAMPTZ" in combined_sql
+
+
+def test_supabase_config_disables_signup() -> None:
+    """supabase/config.toml で新規サインアップが無効化（enable_signup = false）されていることを検証する。"""
+    assert SUPABASE_CONFIG_TOML.exists(), f"Missing {SUPABASE_CONFIG_TOML}"
+    cfg = tomllib.loads(SUPABASE_CONFIG_TOML.read_text(encoding="utf-8"))
+    assert cfg.get("auth", {}).get("enable_signup") is False
