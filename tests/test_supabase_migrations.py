@@ -22,6 +22,12 @@ INITIAL_TABLES = (
     "jobs",
 )
 
+# 新規マイグレーションを追加したら、ここへ登録したうえで対応する制約テストを追加する
+EXPECTED_MIGRATIONS = (
+    "0001_initial_schema.sql",
+    "0002_supabase_rls.sql",
+)
+
 
 def _load_all_migrations() -> list[tuple[Path, str]]:
     files = sorted(MIGRATIONS_DIR.glob("*.sql"))
@@ -30,8 +36,14 @@ def _load_all_migrations() -> list[tuple[Path, str]]:
 
 
 def test_migration_filenames_and_vendor_separation() -> None:
-    """連番命名規約（NNNN_name.sql・重複なし）と、非 RLS ファイルのベンダー中立性を検証する。"""
+    """連番命名規約・テスト未登録の新規マイグレーション検知・非 RLS ファイルのベンダー中立性を検証する。"""
     migrations = _load_all_migrations()
+    actual_names = tuple(p.name for p, _ in migrations)
+    assert actual_names == EXPECTED_MIGRATIONS, (
+        "テスト未登録のマイグレーションが追加または削除されました。"
+        f"EXPECTED_MIGRATIONS を更新し、新規マイグレーションの制約テストを追加してください: actual={actual_names}"
+    )
+
     seen_prefixes: set[str] = set()
 
     for path, sql in migrations:
