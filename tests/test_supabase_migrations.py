@@ -1,4 +1,4 @@
-"""supabase/migrations/ のスキーマ定義・RLS ポリシー・分離方針を検証するテスト。"""
+"""supabase/migrations/ の全マイグレーションを横断検証するテスト（0003+ 追加時も自動追従）。"""
 
 from __future__ import annotations
 
@@ -7,10 +7,14 @@ import re
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 MIGRATIONS_DIR = ROOT_DIR / "supabase" / "migrations"
-SCHEMA_SQL = MIGRATIONS_DIR / "0001_initial_schema.sql"
-RLS_SQL = MIGRATIONS_DIR / "0002_supabase_rls.sql"
 
-EXPECTED_TABLES = (
+MIGRATION_FILENAME_RE = re.compile(r"^(\d{4})_[a-z0-9_]+\.sql$")
+CREATE_TABLE_RE = re.compile(
+    r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.)?([a-z_][a-z0-9_]*)\b",
+    re.I,
+)
+
+INITIAL_TABLES = (
     "channels",
     "candidates",
     "evidences",
@@ -19,58 +23,80 @@ EXPECTED_TABLES = (
 )
 
 
-def test_migration_files_exist_and_separated() -> None:
-    """純粋 Postgres DDL と Supabase RLS 定義が 2 ファイルに分離されていることを確認する。"""
-    assert SCHEMA_SQL.exists(), f"Missing {SCHEMA_SQL}"
-    assert RLS_SQL.exists(), f"Missing {RLS_SQL}"
-
-    schema_text = SCHEMA_SQL.read_text(encoding="utf-8")
-    # 0001 には Supabase 固有ロールや auth.uid() を含めない（ベンダー中立）
-    assert "TO authenticated" not in schema_text
-    assert "auth.uid()" not in schema_text
-    assert "ROW LEVEL SECURITY" not in schema_text
+def _load_all_migrations() -> list[tuple[Path, str]]:
+    files = sorted(MIGRATIONS_DIR.glob("*.sql"))
+    assert files, f"No migration SQL files found in {MIGRATIONS_DIR}"
+    return [(p, p.read_text(encoding="utf-8")) for p in files]
 
 
-def test_initial_schema_defines_all_tables_and_key_constraints() -> None:
-    """主要 5 テーブルと重要制約（channels 重み/状態・candidates 一意性・evidences SHA-256・jobs 種別）を検証する。"""
-    sql = SCHEMA_SQL.read_text(encoding="utf-8")
+def test_migration_filenames_and_vendor_separation() -> None:
+    """連番命名規約（NNNN_name.sql・重複なし）と、非 RLS ファイルのベンダー中立性を検証する。"""
+    migrations = _load_all_migrations()
+    seen_prefixes: set[str] = set()
 
-    for table in EXPECTED_TABLES:
-        assert re.search(rf"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+{table}\b", sql, re.I), (
-            f"Table {table} not defined in {SCHEMA_SQL.name}"
-        )
+    for path, sql in migrations:
+        match = MIGRATION_FILENAME_RE.match(path.name)
+        assert match, f"マイグレーションファイル名が規約 (NNNN_name.sql) に一致しません: {path.name}"
+        prefix = match.group(1)
+        assert prefix not in seen_prefixes, f"マイグレーション番号が重複しています: {prefix}"
+        seen_prefixes.add(prefix)
+
+        # RLS 専用ファイル（*_rls*.sql）には Supabase 固有ロールを許可、それ以外は純粋 Postgres DDL を維持
+        if "rls" not in path.name:
+            assert "TO authenticated" not in sql, f"{path.name} に Supabase 固有の TO authenticated が含まれています"
+            assert "auth.uid()" not in sql, f"{path.name} に Supabase 固有の auth.uid() が含まれています"
+            assert "ROW LEVEL SECURITY" not in sql, f"{path.name} に RLS 定義が混入しています（*_rls.sql へ分離してください）"
+
+
+def test_all_created_tables_have_rls_and_revoke_anon() -> None:
+    """0001〜最新マイグレーションで作成された全テーブルに RLS 有効化と anon 拒否が設定されていることを検証する。"""
+    migrations = _load_all_migrations()
+    combined_sql = "\n".join(sql for _, sql in migrations)
+
+    created_tables: set[str] = set()
+    for _, sql in migrations:
+        for m in CREATE_TABLE_RE.finditer(sql):
+            created_tables.add(m.group(1).lower())
+
+    for required in INITIAL_TABLES:
+        assert required in created_tables, f"必須初期テーブル {required} がマイグレーションに存在しません"
+
+    for table in sorted(created_tables):
+        assert re.search(
+            rf"ALTER\s+TABLE\s+(?:public\.)?{table}\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY\s*;",
+            combined_sql,
+            re.I,
+        ), f"テーブル {table} に ENABLE ROW LEVEL SECURITY が設定されていません"
+        assert re.search(
+            rf"REVOKE\s+ALL\s+ON\s+TABLE\s+(?:public\.)?{table}\s+FROM\s+anon\s*;",
+            combined_sql,
+            re.I,
+        ), f"テーブル {table} に REVOKE ALL ... FROM anon が設定されていません"
+
+    # どのマイグレーションにも anon 向けポリシーが存在しないこと
+    assert re.search(r"\bTO\s+anon\b", combined_sql, re.I) is None
+
+
+def test_initial_schema_key_constraints_and_evidence_append_only() -> None:
+    """重要制約（channels 重み/状態・candidates 一意性・evidences 追記専用・jobs リース列）を検証する。"""
+    migrations = _load_all_migrations()
+    combined_sql = "\n".join(sql for _, sql in migrations)
 
     # channels: status / priority_weight / weight_mode
-    assert "'approved', 'paused', 'archived'" in sql
-    assert "priority_weight INTEGER NOT NULL DEFAULT 50" in sql
-    assert "'manual', 'auto'" in sql
+    assert "'approved', 'paused', 'archived'" in combined_sql
+    assert "priority_weight INTEGER NOT NULL DEFAULT 50" in combined_sql
+    assert "'manual', 'auto'" in combined_sql
 
     # candidates: channel_id PRIMARY KEY（再取り込み冪等）
-    assert "channel_id TEXT PRIMARY KEY" in sql
+    assert "channel_id TEXT PRIMARY KEY" in combined_sql
 
-    # evidences: storage_path UNIQUE / sha256 64文字制約
-    assert "storage_path TEXT NOT NULL UNIQUE" in sql
-    assert "char_length(sha256) = 64" in sql
+    # evidences: storage_path UNIQUE / sha256 64文字制約 / 追記専用（UPDATE・DELETE・ALL ポリシーなし）
+    assert "storage_path TEXT NOT NULL UNIQUE" in combined_sql
+    assert "char_length(sha256) = 64" in combined_sql
+    assert re.search(r"ON\s+evidences\s+FOR\s+(?:UPDATE|DELETE|ALL)\b", combined_sql, re.I) is None
 
     # jobs: 6種別 + リース列
     for job_type in ("fetch_video", "analyze", "render_short", "upload", "capture_evidence", "cleanup"):
-        assert f"'{job_type}'" in sql
-    assert "lease_token UUID" in sql
-    assert "lease_expires_at TIMESTAMPTZ" in sql
-
-
-def test_rls_enabled_for_all_tables_and_anon_revoked() -> None:
-    """全 5 テーブルで RLS が有効化され、anon が拒否され、evidences が追記専用であることを検証する。"""
-    sql = RLS_SQL.read_text(encoding="utf-8")
-
-    for table in EXPECTED_TABLES:
-        assert f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;" in sql
-        assert f"REVOKE ALL ON TABLE {table} FROM anon;" in sql
-
-    # anon 向けポリシーが存在しないこと
-    assert re.search(r"\bTO\s+anon\b", sql, re.I) is None
-
-    # evidences は追記専用（UPDATE / DELETE ポリシーを持たない）
-    assert "FOR UPDATE\n    TO authenticated" not in sql
-    assert "FOR DELETE\n    TO authenticated" not in sql
-    assert 'ON evidences\n    FOR ALL' not in sql
+        assert f"'{job_type}'" in combined_sql
+    assert "lease_token UUID" in combined_sql
+    assert "lease_expires_at TIMESTAMPTZ" in combined_sql
