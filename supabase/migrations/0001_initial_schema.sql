@@ -27,6 +27,16 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'job_status') THEN
         CREATE TYPE job_status AS ENUM ('queued', 'running', 'succeeded', 'failed');
     END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'processed_video_status') THEN
+        CREATE TYPE processed_video_status AS ENUM (
+            'processing',
+            'uploaded_private',
+            'uploaded_unlisted',
+            'published',
+            'failed',
+            'deleted'
+        );
+    END IF;
 END
 $$;
 
@@ -176,10 +186,9 @@ CREATE INDEX IF NOT EXISTS idx_evidences_channel_captured
 -- 4. processed_videos
 CREATE TABLE IF NOT EXISTS processed_videos (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    source_video_id VARCHAR(64) NOT NULL UNIQUE,
     channel_id VARCHAR(64) NOT NULL,
-    status VARCHAR(64) NOT NULL,
-    uploaded_video_id VARCHAR(64),
+    status processed_video_status NOT NULL DEFAULT 'processing',
+    uploaded_video_id VARCHAR(64) UNIQUE,
     idempotency_key VARCHAR(128) UNIQUE,
     title VARCHAR(255) NOT NULL DEFAULT '',
     processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -187,12 +196,11 @@ CREATE TABLE IF NOT EXISTS processed_videos (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-COMMENT ON TABLE processed_videos IS '処理済み・YouTube 投稿済み動画の履歴';
+COMMENT ON TABLE processed_videos IS '処理済み・YouTube 投稿済み切り抜き動画（成果物 1 本 = 1 行）';
 COMMENT ON COLUMN processed_videos.id IS 'サロゲート主キー（UUID）';
-COMMENT ON COLUMN processed_videos.source_video_id IS '元配信の YouTube 動画 ID（一意制約）';
-COMMENT ON COLUMN processed_videos.channel_id IS '元配信の YouTube チャンネル ID';
-COMMENT ON COLUMN processed_videos.status IS '処理状態（uploaded_private 等）';
-COMMENT ON COLUMN processed_videos.uploaded_video_id IS 'アップロード先の YouTube 動画 ID';
+COMMENT ON COLUMN processed_videos.channel_id IS '主対象 YouTube チャンネル ID';
+COMMENT ON COLUMN processed_videos.status IS '処理・公開状態: processing / uploaded_private / uploaded_unlisted / published / failed / deleted';
+COMMENT ON COLUMN processed_videos.uploaded_video_id IS 'アップロード先の YouTube 動画 ID（一意制約）';
 COMMENT ON COLUMN processed_videos.idempotency_key IS '二重アップロード防止用の冪等キー（#68 / #94 整合）';
 COMMENT ON COLUMN processed_videos.title IS '投稿動画タイトル';
 COMMENT ON COLUMN processed_videos.processed_at IS '処理完了日時';
@@ -207,6 +215,26 @@ CREATE TRIGGER trg_processed_videos_updated_at
     BEFORE UPDATE ON processed_videos
     FOR EACH ROW
     EXECUTE FUNCTION set_updated_at();
+
+-- 4b. processed_video_sources（元配信と切り抜き動画の N 対 N 中間テーブル）
+CREATE TABLE IF NOT EXISTS processed_video_sources (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    processed_video_id UUID NOT NULL REFERENCES processed_videos(id) ON DELETE CASCADE,
+    source_video_id VARCHAR(64) NOT NULL,
+    source_channel_id VARCHAR(64),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (processed_video_id, source_video_id)
+);
+
+COMMENT ON TABLE processed_video_sources IS '切り抜き動画と元配信の N 対 N 関連（1 配信から複数切り抜き・複数配信から 1 まとめに対応）';
+COMMENT ON COLUMN processed_video_sources.id IS 'サロゲート主キー（UUID）';
+COMMENT ON COLUMN processed_video_sources.processed_video_id IS 'processed_videos.id への外部キー';
+COMMENT ON COLUMN processed_video_sources.source_video_id IS '元配信の YouTube 動画 ID';
+COMMENT ON COLUMN processed_video_sources.source_channel_id IS '元配信の YouTube チャンネル ID（コラボ等での複数チャンネル参照用）';
+COMMENT ON COLUMN processed_video_sources.created_at IS 'レコード作成日時';
+
+CREATE INDEX IF NOT EXISTS idx_processed_video_sources_source_video
+    ON processed_video_sources (source_video_id);
 
 -- 5. jobs
 CREATE TABLE IF NOT EXISTS jobs (

@@ -21,6 +21,7 @@ INITIAL_TABLES = (
     "candidates",
     "evidences",
     "processed_videos",
+    "processed_video_sources",
     "jobs",
 )
 
@@ -100,8 +101,19 @@ def test_initial_schema_key_constraints_and_evidence_append_only() -> None:
     assert combined_sql.count("id UUID PRIMARY KEY DEFAULT gen_random_uuid()") == len(INITIAL_TABLES)
 
     # ENUM 型定義
-    for enum_name in ("channel_status", "weight_mode", "candidate_status", "job_type", "job_status"):
+    for enum_name in (
+        "channel_status",
+        "weight_mode",
+        "candidate_status",
+        "processed_video_status",
+        "job_type",
+        "job_status",
+    ):
         assert f"CREATE TYPE {enum_name} AS ENUM" in combined_sql
+
+    # processed_videos / processed_video_sources (N:N)
+    assert "uploaded_video_id VARCHAR(64) UNIQUE" in combined_sql
+    assert "UNIQUE (processed_video_id, source_video_id)" in combined_sql
 
     # channels: status / priority_weight / weight_mode
     assert "'approved', 'paused', 'archived'" in combined_sql

@@ -3,11 +3,12 @@
 -- 関連: Issue #92 / ADR 0001
 -- 他 Postgres へ移行する場合は本ファイルのみ認証基盤に合わせて差し替える。
 
--- 全 5 テーブルで RLS を有効化
+-- 全 6 テーブルで RLS を有効化
 ALTER TABLE channels ENABLE ROW LEVEL SECURITY;
 ALTER TABLE candidates ENABLE ROW LEVEL SECURITY;
 ALTER TABLE evidences ENABLE ROW LEVEL SECURITY;
 ALTER TABLE processed_videos ENABLE ROW LEVEL SECURITY;
+ALTER TABLE processed_video_sources ENABLE ROW LEVEL SECURITY;
 ALTER TABLE jobs ENABLE ROW LEVEL SECURITY;
 
 -- 未認証ロール (anon) からのアクセスを明示的に拒否
@@ -15,6 +16,7 @@ REVOKE ALL ON TABLE channels FROM anon;
 REVOKE ALL ON TABLE candidates FROM anon;
 REVOKE ALL ON TABLE evidences FROM anon;
 REVOKE ALL ON TABLE processed_videos FROM anon;
+REVOKE ALL ON TABLE processed_video_sources FROM anon;
 REVOKE ALL ON TABLE jobs FROM anon;
 
 -- channels: 認証済み管理者のみ読み書き可
@@ -54,6 +56,15 @@ CREATE POLICY "authenticated_insert_evidences"
 DROP POLICY IF EXISTS "authenticated_all_processed_videos" ON processed_videos;
 CREATE POLICY "authenticated_all_processed_videos"
     ON processed_videos
+    FOR ALL
+    TO authenticated
+    USING (true)
+    WITH CHECK (true);
+
+-- processed_video_sources: 認証済み管理者のみ読み書き可
+DROP POLICY IF EXISTS "authenticated_all_processed_video_sources" ON processed_video_sources;
+CREATE POLICY "authenticated_all_processed_video_sources"
+    ON processed_video_sources
     FOR ALL
     TO authenticated
     USING (true)
