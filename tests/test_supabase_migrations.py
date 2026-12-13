@@ -92,21 +92,28 @@ def test_all_created_tables_have_rls_and_revoke_anon() -> None:
 
 
 def test_initial_schema_key_constraints_and_evidence_append_only() -> None:
-    """重要制約（channels 重み/状態・candidates 一意性・evidences 追記専用・jobs リース列）を検証する。"""
+    """重要制約（UUID PK 統一・ENUM・channels 重み/状態・candidates 一意性・evidences 追記専用・jobs リース列）を検証する。"""
     migrations = _load_all_migrations()
     combined_sql = "\n".join(sql for _, sql in migrations)
+
+    # 全 5 テーブルで UUID サロゲート主キーを採用
+    assert combined_sql.count("id UUID PRIMARY KEY DEFAULT gen_random_uuid()") == len(INITIAL_TABLES)
+
+    # ENUM 型定義
+    for enum_name in ("channel_status", "weight_mode", "candidate_status", "job_type", "job_status"):
+        assert f"CREATE TYPE {enum_name} AS ENUM" in combined_sql
 
     # channels: status / priority_weight / weight_mode
     assert "'approved', 'paused', 'archived'" in combined_sql
     assert "priority_weight INTEGER NOT NULL DEFAULT 50" in combined_sql
     assert "'manual', 'auto'" in combined_sql
 
-    # candidates: channel_id PRIMARY KEY（再取り込み冪等）
-    assert "channel_id TEXT PRIMARY KEY" in combined_sql
+    # candidates: channel_id UNIQUE（再取り込み冪等）
+    assert "channel_id VARCHAR(64) NOT NULL UNIQUE" in combined_sql
 
-    # evidences: storage_path UNIQUE / sha256 64文字制約 / 追記専用（UPDATE・DELETE・ALL ポリシーなし）
+    # evidences: storage_path UNIQUE / sha256 CHAR(64) / 追記専用（UPDATE・DELETE・ALL ポリシーなし）
     assert "storage_path TEXT NOT NULL UNIQUE" in combined_sql
-    assert "char_length(sha256) = 64" in combined_sql
+    assert "sha256 CHAR(64) NOT NULL CHECK (char_length(sha256) = 64)" in combined_sql
     assert re.search(r"ON\s+evidences\s+FOR\s+(?:UPDATE|DELETE|ALL)\b", combined_sql, re.I) is None
 
     # jobs: 6種別 + リース列

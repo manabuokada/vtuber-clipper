@@ -2,6 +2,34 @@
 -- 純粋な PostgreSQL 標準 DDL（Supabase 固有記述を含まない）
 -- 関連: Issue #92 / ADR 0001 (docs/adr/0001-web-ui-and-datastore.md)
 
+-- 列挙型（ENUM）定義（冪等作成）
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'channel_status') THEN
+        CREATE TYPE channel_status AS ENUM ('approved', 'paused', 'archived');
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'weight_mode') THEN
+        CREATE TYPE weight_mode AS ENUM ('manual', 'auto');
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'candidate_status') THEN
+        CREATE TYPE candidate_status AS ENUM ('pending_review', 'approved', 'rejected', 'hold');
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'job_type') THEN
+        CREATE TYPE job_type AS ENUM (
+            'fetch_video',
+            'analyze',
+            'render_short',
+            'upload',
+            'capture_evidence',
+            'cleanup'
+        );
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'job_status') THEN
+        CREATE TYPE job_status AS ENUM ('queued', 'running', 'succeeded', 'failed');
+    END IF;
+END
+$$;
+
 -- updated_at 自動更新トリガー関数
 CREATE OR REPLACE FUNCTION set_updated_at()
 RETURNS TRIGGER
@@ -15,17 +43,16 @@ $$;
 
 -- 1. channels
 CREATE TABLE IF NOT EXISTS channels (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    handle TEXT,
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    channel_id VARCHAR(64) NOT NULL UNIQUE,
+    name VARCHAR(255) NOT NULL,
+    handle VARCHAR(128),
     channel_url TEXT,
-    status TEXT NOT NULL DEFAULT 'approved'
-        CHECK (status IN ('approved', 'paused', 'archived')),
+    status channel_status NOT NULL DEFAULT 'approved',
     status_reason TEXT NOT NULL DEFAULT '',
     priority_weight INTEGER NOT NULL DEFAULT 50
         CHECK (priority_weight >= 0 AND priority_weight <= 100),
-    weight_mode TEXT NOT NULL DEFAULT 'manual'
-        CHECK (weight_mode IN ('manual', 'auto')),
+    weight_mode weight_mode NOT NULL DEFAULT 'manual',
     approved_at TIMESTAMPTZ,
     clip_tags JSONB NOT NULL DEFAULT '[]'::jsonb,
     exclude_rules JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -38,7 +65,8 @@ CREATE TABLE IF NOT EXISTS channels (
 );
 
 COMMENT ON TABLE channels IS '承認済みチャンネル台帳（削除せず status で管理し再発掘を防止）';
-COMMENT ON COLUMN channels.id IS 'YouTube チャンネル ID（主キー）';
+COMMENT ON COLUMN channels.id IS 'サロゲート主キー（UUID）';
+COMMENT ON COLUMN channels.channel_id IS 'YouTube チャンネル ID（一意制約・upsert キー）';
 COMMENT ON COLUMN channels.name IS 'チャンネル名';
 COMMENT ON COLUMN channels.handle IS 'YouTube ハンドル（@xxx）';
 COMMENT ON COLUMN channels.channel_url IS 'チャンネル URL';
@@ -67,15 +95,15 @@ CREATE TRIGGER trg_channels_updated_at
 
 -- 2. candidates
 CREATE TABLE IF NOT EXISTS candidates (
-    channel_id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    handle TEXT,
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    channel_id VARCHAR(64) NOT NULL UNIQUE,
+    name VARCHAR(255) NOT NULL,
+    handle VARCHAR(128),
     channel_url TEXT,
-    status TEXT NOT NULL DEFAULT 'pending_review'
-        CHECK (status IN ('pending_review', 'approved', 'rejected', 'hold')),
+    status candidate_status NOT NULL DEFAULT 'pending_review',
     subscribers INTEGER,
     video_count INTEGER,
-    clip_saturation_status TEXT,
+    clip_saturation_status VARCHAR(64),
     third_party_clip_count INTEGER,
     guideline_excerpt TEXT NOT NULL DEFAULT '',
     sample_video_url TEXT,
@@ -90,7 +118,8 @@ CREATE TABLE IF NOT EXISTS candidates (
 );
 
 COMMENT ON TABLE candidates IS '発掘候補チャンネル（channel_id でユニーク・再取り込み冪等）';
-COMMENT ON COLUMN candidates.channel_id IS 'YouTube チャンネル ID（主キー・再取り込み冪等）';
+COMMENT ON COLUMN candidates.id IS 'サロゲート主キー（UUID）';
+COMMENT ON COLUMN candidates.channel_id IS 'YouTube チャンネル ID（一意制約・再取り込み冪等キー）';
 COMMENT ON COLUMN candidates.name IS 'チャンネル名';
 COMMENT ON COLUMN candidates.handle IS 'YouTube ハンドル（@xxx）';
 COMMENT ON COLUMN candidates.channel_url IS 'チャンネル URL';
@@ -122,9 +151,9 @@ CREATE TRIGGER trg_candidates_updated_at
 -- 3. evidences
 CREATE TABLE IF NOT EXISTS evidences (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    channel_id TEXT NOT NULL,
+    channel_id VARCHAR(64) NOT NULL,
     storage_path TEXT NOT NULL UNIQUE,
-    sha256 TEXT NOT NULL CHECK (char_length(sha256) = 64),
+    sha256 CHAR(64) NOT NULL CHECK (char_length(sha256) = 64),
     source_url TEXT,
     guideline_url TEXT,
     captured_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -135,7 +164,7 @@ COMMENT ON TABLE evidences IS '許諾証跡メタデータ（追記専用・上�
 COMMENT ON COLUMN evidences.id IS '証跡レコード ID（UUID）';
 COMMENT ON COLUMN evidences.channel_id IS '対象 YouTube チャンネル ID';
 COMMENT ON COLUMN evidences.storage_path IS 'Supabase Storage 内の証跡オブジェクトパス（SHA-256 含み不変）';
-COMMENT ON COLUMN evidences.sha256 IS '証跡ファイル本体の SHA-256 ハッシュ（64文字）';
+COMMENT ON COLUMN evidences.sha256 IS '証跡ファイル本体の SHA-256 ハッシュ（固定 64 文字）';
 COMMENT ON COLUMN evidences.source_url IS '証跡取得元の動画/チャンネル URL';
 COMMENT ON COLUMN evidences.guideline_url IS '外部ガイドライン URL';
 COMMENT ON COLUMN evidences.captured_at IS '証跡取得日時';
@@ -146,19 +175,21 @@ CREATE INDEX IF NOT EXISTS idx_evidences_channel_captured
 
 -- 4. processed_videos
 CREATE TABLE IF NOT EXISTS processed_videos (
-    source_video_id TEXT PRIMARY KEY,
-    channel_id TEXT NOT NULL,
-    status TEXT NOT NULL,
-    uploaded_video_id TEXT,
-    idempotency_key TEXT UNIQUE,
-    title TEXT NOT NULL DEFAULT '',
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    source_video_id VARCHAR(64) NOT NULL UNIQUE,
+    channel_id VARCHAR(64) NOT NULL,
+    status VARCHAR(64) NOT NULL,
+    uploaded_video_id VARCHAR(64),
+    idempotency_key VARCHAR(128) UNIQUE,
+    title VARCHAR(255) NOT NULL DEFAULT '',
     processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 COMMENT ON TABLE processed_videos IS '処理済み・YouTube 投稿済み動画の履歴';
-COMMENT ON COLUMN processed_videos.source_video_id IS '元配信の YouTube 動画 ID（主キー）';
+COMMENT ON COLUMN processed_videos.id IS 'サロゲート主キー（UUID）';
+COMMENT ON COLUMN processed_videos.source_video_id IS '元配信の YouTube 動画 ID（一意制約）';
 COMMENT ON COLUMN processed_videos.channel_id IS '元配信の YouTube チャンネル ID';
 COMMENT ON COLUMN processed_videos.status IS '処理状態（uploaded_private 等）';
 COMMENT ON COLUMN processed_videos.uploaded_video_id IS 'アップロード先の YouTube 動画 ID';
@@ -180,24 +211,15 @@ CREATE TRIGGER trg_processed_videos_updated_at
 -- 5. jobs
 CREATE TABLE IF NOT EXISTS jobs (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    type TEXT NOT NULL
-        CHECK (type IN (
-            'fetch_video',
-            'analyze',
-            'render_short',
-            'upload',
-            'capture_evidence',
-            'cleanup'
-        )),
+    type job_type NOT NULL,
     pipeline_run_id UUID,
     payload JSONB NOT NULL DEFAULT '{}'::jsonb,
-    status TEXT NOT NULL DEFAULT 'queued'
-        CHECK (status IN ('queued', 'running', 'succeeded', 'failed')),
+    status job_status NOT NULL DEFAULT 'queued',
     attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
     max_attempts INTEGER NOT NULL DEFAULT 3 CHECK (max_attempts >= 1),
     lease_token UUID,
     lease_expires_at TIMESTAMPTZ,
-    locked_by TEXT,
+    locked_by VARCHAR(128),
     locked_at TIMESTAMPTZ,
     result JSONB,
     error TEXT,
