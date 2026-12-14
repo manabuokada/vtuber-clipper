@@ -1,0 +1,8 @@
+# Supabase プロジェクト設定（ローカル開発・Auth ポリシー明示）
+# 関連: Issue #92 / ADR 0001 (docs/adr/0001-web-ui-and-datastore.md)
+
+project_id = "vtuber-clipper"
+
+[auth]
+# 単一管理者運用のため、新規サインアップは無効化する
+enable_signup = false
