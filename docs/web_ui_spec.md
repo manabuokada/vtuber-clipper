@@ -46,16 +46,17 @@ flowchart TD
     H --> I["人間が内容を確認し<br/>承認 / 却下 / 保留 を選択"]
     I --> J["確認ダイアログ表示<br/>（自動承認は禁止）"]
     J -- 承認確定 --> K["Postgres 関数（単一トランザクション）で<br/>channels upsert ＋ candidates.status = approved"]
-    K --> L{"トランザクション成功？"}
+    K --> L{"RPC 応答"}
     L -- 成功 --> M["承認完了を表示（/channels/:id へ遷移可）"]
-    L -- 失敗 --> N["ロールバック（元の status を維持）<br/>エラー表示・冪等に再試行可能"]
+    L -- DBエラー --> N["ロールバック（元の status を維持）<br/>エラー表示・冪等に再試行可能"]
+    L -- 通信断等で結果不明 --> P["candidates.status を再取得して判定<br/>（approved なら完了表示 / 未承認なら再試行）"]
     J -- 却下/保留確定 --> O["review_note 保存<br/>candidates.status = rejected / hold"]
 ```
 
 - **原則**:
   - 証跡未取得（`evidences` に該当 `channel_id` のレコードが 0 件）の候補は承認できない。
   - 承認・却下・保留はいずれも明示的なボタン操作＋確認ダイアログ経由とし、自動承認は行わない。
-  - **承認確定の原子性・冪等性**: `channels` への upsert と `candidates.status = 'approved'` の更新は Postgres の RPC 関数（単一トランザクション）で一体実行する。片方でも失敗した場合はロールバックされ、`candidates.status` は元の状態（`pending_review` / `hold`）のまま維持し、画面にエラーを表示する。`channels.channel_id` の一意制約による upsert のため、再試行を繰り返してもデータ整合性は崩れない。
+  - **承認確定の原子性・冪等性**: `channels` への upsert と `candidates.status = 'approved'` の更新は Postgres の RPC 関数（単一トランザクション）で一体実行する。DB エラー時はロールバックされ、`candidates.status` は元の状態（`pending_review` / `hold`）のまま維持し、画面にエラーを表示する。通信断等で RPC の結果が不明な場合は、表示結果を決める前に `candidates.status` を再取得し、承認済みなら完了表示、未承認なら再試行を案内する。`channels.channel_id` の一意制約による upsert のため、再試行を繰り返してもデータ整合性は崩れない。
 
 ---
 
