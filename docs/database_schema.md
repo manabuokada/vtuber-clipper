@@ -94,4 +94,7 @@ erDiagram
 - **2 ファイル分離**: `0001_initial_schema.sql`（純粋 PostgreSQL DDL）と `0002_supabase_rls.sql`（Supabase Auth 向け RLS）を分離し、他 Postgres への移行性を確保。
 - **RLS**: 全 6 テーブルで `ENABLE ROW LEVEL SECURITY` を有効化し、`anon` ロールから全権限を `REVOKE`。
 - **サインアップ無効化**: `supabase/config.toml` で `[auth] enable_signup = false` を明示。
-- **追記専用**: `evidences` は `authenticated` に対しても `SELECT` / `INSERT` のみ許可し、改ざん・削除を防止。
+- **最小権限 RLS**:
+  - `channels` / `candidates`: `authenticated` は `SELECT` / `INSERT` / `UPDATE` のみ許可し、`DELETE` を禁止（`archived` 保持・誤削除防止）。※承認時の証跡存在チェック強制（RPC 経由限定）は `#20` で導入。
+  - `evidences` / `processed_videos` / `processed_video_sources`: `authenticated` は `SELECT` のみ許可（書き込みは Storage 保存確認や投稿処理を行う `service_role` 経由に限定し、証跡・冪等キーの改ざん・削除を防止）。
+  - `jobs`: `authenticated` は `SELECT` と初期状態（`status = 'queued'`, `attempts = 0`, リース/結果列 `NULL`）での `INSERT` のみ許可（取得・リース・完了記録は `service_role` のみ）。
